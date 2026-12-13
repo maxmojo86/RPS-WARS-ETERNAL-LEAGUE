@@ -79,7 +79,7 @@ export const TACTIC_PROFILES: Record<CoachTacticId, TacticModifiers> = {
 
 /**
  * Evaluates a faction's recent match telemetry and adapts the AI coach's
- * tactical doctrine for the next fixture.
+ * tactical doctrine for the next fixture. Supports both decisive matches and draws.
  */
 export function adaptCoachAfterMatch(
   coach: CoachState,
@@ -90,7 +90,8 @@ export function adaptCoachAfterMatch(
   const prey = FACTIONS[faction].prey;
   const predator = FACTIONS[faction].predator;
 
-  const won = archive.winner === faction;
+  const won = !archive.isDraw && archive.winner === faction;
+  const drew = archive.isDraw && archive.tiedFactions.includes(faction);
   const eliminations = archive.eliminationsByFaction[faction];
   const survivors = archive.finalCounts[faction];
 
@@ -98,6 +99,7 @@ export function adaptCoachAfterMatch(
     {
       matchId: archive.id,
       won,
+      drew,
       eliminations,
       survivors,
       duration: archive.durationSeconds,
@@ -109,8 +111,8 @@ export function adaptCoachAfterMatch(
   const recentWins = updatedHistory.filter((r) => r.won).length;
   const avgElims =
     updatedHistory.reduce((acc, r) => acc + r.eliminations, 0) / recentCount;
-  const predatorWon = archive.winner === predator;
-  const preyWon = archive.winner === prey;
+  const predatorWon = !archive.isDraw && archive.winner === predator;
+  const preyWon = !archive.isDraw && archive.winner === prey;
   const myStanding = standings[faction];
   const predatorStanding = standings[predator];
 
@@ -118,8 +120,13 @@ export function adaptCoachAfterMatch(
   let rationale = coach.rationale;
   let adapted = false;
 
-  if (won && myStanding.winStreak >= 2) {
-    // Keep riding a hot tactic, or refine slightly for variety
+  if (drew) {
+    // Explicit draw: shift spacing to break deadlock next match
+    chosen =
+      coach.currentTactic === 'wing_flank' ? 'phalanx_shield' : 'wing_flank';
+    rationale = `Following a deadlock draw (${Math.round(archive.durationSeconds)}s), pivoting to ${TACTIC_PROFILES[chosen].label} to force a decisive endgame separation.`;
+    adapted = chosen !== coach.currentTactic;
+  } else if (won && myStanding.winStreak >= 2) {
     if (avgElims >= 9 && coach.currentTactic !== 'wing_flank') {
       chosen = 'wing_flank';
       rationale = `Building on a ${myStanding.winStreak}-match win streak by widening lanes into Wing Envelopment to counter anticipated traps.`;
@@ -129,30 +136,31 @@ export function adaptCoachAfterMatch(
       rationale = `Retaining ${TACTIC_PROFILES[chosen].label} after ${myStanding.winStreak} consecutive victories (${avgElims.toFixed(1)} avg eliminations).`;
     }
   } else if (predatorWon && archive.durationSeconds < 34) {
-    // Got wiped quickly by predator -> switch to Evasive Kite
     chosen = 'evasive_kite';
     rationale = `${FACTIONS[predator].name} closed too quickly last match (${Math.round(archive.durationSeconds)}s). Switching to Evasive Kite to stretch ${FACTIONS[predator].name}'s pursuit lines.`;
     adapted = true;
   } else if (predatorWon && predatorStanding.points > myStanding.points) {
-    // Predator is leading the table -> tighten up into Phalanx or Evasive Kite
-    chosen = coach.currentTactic === 'evasive_kite' ? 'phalanx_shield' : 'evasive_kite';
+    chosen =
+      coach.currentTactic === 'evasive_kite' ? 'phalanx_shield' : 'evasive_kite';
     rationale = `Countering ${FACTIONS[predator].teamName}'s table surge with ${TACTIC_PROFILES[chosen].label} to preserve late-match survivors.`;
     adapted = true;
   } else if (preyWon) {
-    // Our prey actually won the match — we failed to pressure them!
     chosen = avgElims < 7 ? 'blitz_rush' : 'wing_flank';
     rationale = `${FACTIONS[prey].name} slipped past our lines to win. Deploying ${TACTIC_PROFILES[chosen].label} to hunt ${FACTIONS[prey].name} immediately off the whistle.`;
     adapted = true;
   } else if (recentWins === 0 && recentCount >= 2) {
-    // Slump breaker: pick a different tactic than current
-    const options: CoachTacticId[] = [
-      'wing_flank',
-      'blitz_rush',
-      'evasive_kite',
-      'phalanx_shield',
-      'balanced_press',
-    ].filter((t) => t !== coach.currentTactic) as CoachTacticId[];
-    const idx = (archive.season + archive.week + Math.round(archive.durationSeconds)) % options.length;
+    const options: CoachTacticId[] = (
+      [
+        'wing_flank',
+        'blitz_rush',
+        'evasive_kite',
+        'phalanx_shield',
+        'balanced_press',
+      ] as CoachTacticId[]
+    ).filter((t) => t !== coach.currentTactic);
+    const idx =
+      (archive.season + archive.week + Math.round(archive.durationSeconds)) %
+      options.length;
     chosen = options[idx];
     rationale = `Snapping a ${recentCount}-match dry spell by overhauling spacing into ${TACTIC_PROFILES[chosen].label}.`;
     adapted = true;

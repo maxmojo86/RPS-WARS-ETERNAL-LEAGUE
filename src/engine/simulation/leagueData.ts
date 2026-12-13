@@ -188,6 +188,7 @@ export function createInitialStandings(): Record<FactionId, FactionStanding> {
       shortCode: FACTIONS.rock.shortCode,
       matches: 0,
       wins: 0,
+      draws: 0,
       secondPlaces: 0,
       thirdPlaces: 0,
       points: 0,
@@ -203,6 +204,7 @@ export function createInitialStandings(): Record<FactionId, FactionStanding> {
       shortCode: FACTIONS.paper.shortCode,
       matches: 0,
       wins: 0,
+      draws: 0,
       secondPlaces: 0,
       thirdPlaces: 0,
       points: 0,
@@ -218,6 +220,7 @@ export function createInitialStandings(): Record<FactionId, FactionStanding> {
       shortCode: FACTIONS.scissors.shortCode,
       matches: 0,
       wins: 0,
+      draws: 0,
       secondPlaces: 0,
       thirdPlaces: 0,
       points: 0,
@@ -280,6 +283,7 @@ export function createInitialLeagueState(): LeaguePersistentState {
 export function createInitialCommentatorMemory(): CommentatorMemory {
   return {
     totalMatchesCalled: 0,
+    allTimeDraws: 0,
     factionAllTimeWins: { rock: 0, paper: 0, scissors: 0 },
     seasonChampions: [],
     longestWinStreak: null,
@@ -288,6 +292,14 @@ export function createInitialCommentatorMemory(): CommentatorMemory {
     milestones: [],
     recentTopicsUsed: [],
   };
+}
+
+export function createStableMatchId(
+  season: number,
+  week: number,
+  matchInWeek: number,
+): string {
+  return `S${season}-W${week}-M${matchInWeek}`;
 }
 
 export function createInitialFantasyState(athletes: AthleteProfile[]): FantasyRosterState {

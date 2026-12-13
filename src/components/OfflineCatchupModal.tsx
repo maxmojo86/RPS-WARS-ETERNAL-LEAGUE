@@ -57,25 +57,39 @@ export const OfflineCatchupModal: React.FC<OfflineCatchupModalProps> = ({
           )}
 
           <div className="max-h-56 overflow-y-auto broadcast-scroll divide-y divide-slate-800 border border-slate-800 rounded-lg">
-            {report.records.map((rec) => (
-              <div
-                key={rec.id}
-                className="px-3 py-2 bg-[#0b111e] flex items-center justify-between text-xs gap-2"
-              >
-                <span className="font-mono-num text-slate-400 shrink-0">
-                  S{rec.season} W{rec.week} M{rec.matchInWeek}
-                </span>
-                <span
-                  className="font-semibold truncate"
-                  style={{ color: FACTIONS[rec.winner].primaryHex }}
+            {report.records.map((rec) => {
+              const isDraw = rec.isDraw || rec.winner === null;
+              const winMeta = rec.winner ? FACTIONS[rec.winner] : null;
+              const tiedLabel =
+                rec.tiedFactions && rec.tiedFactions.length > 0
+                  ? rec.tiedFactions.map((f) => FACTIONS[f].shortCode).join('/')
+                  : 'All';
+              return (
+                <div
+                  key={rec.id}
+                  className="px-3 py-2 bg-[#0b111e] flex items-center justify-between text-xs gap-2"
                 >
-                  {FACTIONS[rec.winner].teamName}
-                </span>
-                <span className="text-slate-400 truncate text-right">
-                  MVP {rec.mvp.name} ({rec.mvp.eliminations}K)
-                </span>
-              </div>
-            ))}
+                  <span className="font-mono-num text-slate-400 shrink-0">
+                    S{rec.season} W{rec.week} M{rec.matchInWeek}
+                  </span>
+                  {isDraw || !winMeta ? (
+                    <span className="font-semibold truncate text-slate-200">
+                      Official Draw ({tiedLabel})
+                    </span>
+                  ) : (
+                    <span
+                      className="font-semibold truncate"
+                      style={{ color: winMeta.primaryHex }}
+                    >
+                      {winMeta.teamName}
+                    </span>
+                  )}
+                  <span className="text-slate-400 truncate text-right">
+                    MVP {rec.mvp.name} ({rec.mvp.eliminations}K)
+                  </span>
+                </div>
+              );
+            })}
           </div>
 
           <div className="flex justify-end">

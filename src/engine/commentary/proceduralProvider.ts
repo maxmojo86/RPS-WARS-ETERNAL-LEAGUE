@@ -285,6 +285,23 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
     archive: MatchArchiveRecord,
     ctx: CommentaryContext,
   ): CommentaryLine {
+    if (archive.isDraw || archive.winner === null) {
+      const tiedNames =
+        archive.tiedFactions.length > 0
+          ? archive.tiedFactions.map((f) => FACTIONS[f].teamName).join(' and ')
+          : 'the remaining factions';
+      const cause =
+        archive.drawReason === 'arena_wipeout'
+          ? 'a complete arena wipeout'
+          : 'an overtime stalemate deadlock';
+      return makeLine(
+        'vance',
+        `FINAL WHISTLE — IT'S AN OFFICIAL DRAW! Season ${archive.season} Week ${archive.week} ends in ${cause} at ${archive.durationSeconds} seconds with ${tiedNames} splitting the points! ${archive.mvp.name} still claims MVP honors with ${archive.mvp.eliminations} eliminations!`,
+        'urgent',
+        archive.drawReason === 'arena_wipeout' ? 'Arena Wipeout Draw' : 'Match Draw',
+      );
+    }
+
     const winnerMeta = FACTIONS[archive.winner];
     const standing = ctx.standings[archive.winner];
     const streakNote =
@@ -304,19 +321,69 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
     archive: MatchArchiveRecord,
     ctx: CommentaryContext,
   ): CommentaryLine[] {
-    const winnerMeta = FACTIONS[archive.winner];
-    const runnerMeta = FACTIONS[archive.runnerUp];
-    const thirdMeta = FACTIONS[archive.thirdPlace];
-    const winCoach = ctx.coaches[archive.winner];
-    const winStanding = ctx.standings[archive.winner];
-    const allTimeWins = ctx.memory.factionAllTimeWins[archive.winner];
     const mvpProfile = ctx.athletes.find((a) => a.id === archive.mvp.athleteId);
     const mvpCareerElims = mvpProfile?.career.eliminations ?? archive.mvp.eliminations;
     const mvpMvps = mvpProfile?.career.mvps ?? 1;
 
+    if (archive.isDraw || archive.winner === null) {
+      const tiedNames =
+        archive.tiedFactions.length > 0
+          ? archive.tiedFactions.map((f) => FACTIONS[f].teamName).join(' & ')
+          : 'all contenders';
+      const totalDraws = ctx.memory.allTimeDraws;
+      const drawSummary =
+        archive.drawReason === 'arena_wipeout'
+          ? 'Nobody walked off the pitch standing — simultaneous eliminations cleared the arena!'
+          : 'Neither side blinked before the overtime stalemate horn sounded!';
+
+      return [
+        makeLine(
+          'vance',
+          `Welcome back to the ESN Analyst Desk after a historic draw! ${drawSummary} ${tiedNames} take one standing point each after ${archive.durationSeconds} seconds. Mara, how do you score a finish like that?`,
+          'high',
+          'Draw Desk',
+        ),
+        makeLine(
+          'mara',
+          `${archive.turningPoint} Under Eternal League draw rules, each tied faction earns one point and all win streaks reset, while fantasy rosters score eliminations and survival without a match-win bonus.`,
+          'normal',
+          'Draw Rules',
+        ),
+        makeLine(
+          'brix',
+          `Even without a faction trophy, ${archive.mvp.name} stole the spotlight! ${archive.mvp.eliminations} eliminations and ${archive.mvp.fantasyPoints} fantasy points — that brings ${archive.mvp.name} to ${mvpCareerElims} career eliminations and ${mvpMvps} MVP award${mvpMvps === 1 ? '' : 's'}!`,
+          'normal',
+          'MVP Spotlight',
+        ),
+        makeLine(
+          'mara',
+          `That marks draw number ${totalDraws} across ${ctx.memory.totalMatchesCalled} Eternal League fixtures. All three coaches are already recalibrating their formations for the next kickoff.`,
+          'normal',
+          `All-Time Draws: ${totalDraws}`,
+        ),
+        makeLine(
+          'vance',
+          `Catch your breath — the pitch crew is resetting the colosseum for our next scheduled battle!`,
+          'normal',
+          'Up Next',
+        ),
+      ];
+    }
+
+    const winner = archive.winner;
+    const winnerMeta = FACTIONS[winner];
+    const fallbackOthers = FACTION_LIST.filter((f) => f !== winner);
+    const runnerFaction = archive.runnerUp ?? fallbackOthers[0];
+    const thirdFaction = archive.thirdPlace ?? fallbackOthers[1];
+    const runnerMeta = FACTIONS[runnerFaction];
+    const thirdMeta = FACTIONS[thirdFaction];
+    const winCoach = ctx.coaches[winner];
+    const winStanding = ctx.standings[winner];
+    const allTimeWins = ctx.memory.factionAllTimeWins[winner];
+
     // Detect if this was an upset (winner had fewer points than another faction going in)
     const maxOtherPts = Math.max(
-      ...FACTION_LIST.filter((f) => f !== archive.winner).map(
+      ...FACTION_LIST.filter((f) => f !== winner).map(
         (f) => ctx.standings[f].points,
       ),
     );
@@ -325,13 +392,13 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
     const lines: CommentaryLine[] = [
       makeLine(
         'vance',
-        `Welcome back to the ESN Analyst Desk! ${winnerMeta.teamName} stand victorious after ${archive.durationSeconds} seconds with ${archive.finalCounts[archive.winner]} survivors remaining. Mara, break down how they pulled it off.`,
+        `Welcome back to the ESN Analyst Desk! ${winnerMeta.teamName} stand victorious after ${archive.durationSeconds} seconds with ${archive.finalCounts[winner]} survivors remaining. Mara, break down how they pulled it off.`,
         'high',
         'Post-Match Desk',
       ),
       makeLine(
         'mara',
-        `Look at the numbers: ${winCoach.name} ran ${TACTIC_PROFILES[archive.tacticsUsed[archive.winner]].label} and finished with ${archive.eliminationsByFaction[archive.winner]} faction eliminations. ${archive.turningPoint}`,
+        `Look at the numbers: ${winCoach.name} ran ${TACTIC_PROFILES[archive.tacticsUsed[winner]].label} and finished with ${archive.eliminationsByFaction[winner]} faction eliminations. ${archive.turningPoint}`,
         'normal',
         'Tactical Breakdown',
       ),
@@ -345,7 +412,7 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
         'mara',
         wasUpset
           ? `Historically, this qualifies as a statement upset. That gives ${winnerMeta.name} ${allTimeWins} all-time wins and puts real pressure on ${runnerMeta.teamName} and ${thirdMeta.teamName} ahead of the next fixture.`
-          : `In the Eternal League record books, ${winnerMeta.name} now hold ${allTimeWins} all-time victories and sit on ${winStanding.points} points in Season ${archive.season}. Expect ${ctx.coaches[archive.thirdPlace].name} to make major tactical adjustments next match.`,
+          : `In the Eternal League record books, ${winnerMeta.name} now hold ${allTimeWins} all-time victories and sit on ${winStanding.points} points in Season ${archive.season}. Expect ${ctx.coaches[thirdFaction].name} to make major tactical adjustments next match.`,
         'normal',
         `All-Time Wins: ${allTimeWins}`,
       ),
@@ -401,7 +468,7 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
       );
       createPost(
         'neutral',
-        `Checked the IndexedDB career charts before kickoff — expecting huge fantasy points if overtime hits early.`,
+        `Checked the all-time career charts before kickoff — expecting huge fantasy points if overtime hits early.`,
         '#EternalLeague',
         32,
       );
@@ -440,26 +507,55 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
       }
     } else if (trigger.type === 'victory') {
       const arc = trigger.archive;
-      const wMeta = FACTIONS[arc.winner];
-      const lMeta = FACTIONS[arc.thirdPlace];
-      createPost(
-        arc.winner,
-        `${wMeta.teamName.toUpperCase()} TAKE THE CROWN! ${arc.mvp.name} with ${arc.mvp.eliminations} elims is pure Eternal League greatness!`,
-        `#${wMeta.shortCode}Wins`,
-        380,
-      );
-      createPost(
-        arc.thirdPlace,
-        `Tough finish for ${lMeta.teamName} in ${arc.durationSeconds}s. Trusting ${ctx.coaches[arc.thirdPlace].name} to adapt for next match.`,
-        '#BounceBack',
-        95,
-      );
-      createPost(
-        'neutral',
-        `Post-match desk heating up: ${arc.mvp.name} drops ${arc.mvp.fantasyPoints} fantasy pts in S${arc.season} W${arc.week}.`,
-        '#RPSFantasy',
-        180,
-      );
+      if (arc.isDraw || arc.winner === null) {
+        const tiedTags = arc.tiedFactions.map((f) => FACTIONS[f].shortCode).join('/');
+        const drawFlavor =
+          arc.drawReason === 'arena_wipeout'
+            ? 'COMPLETE ARENA WIPEOUT! ZERO SURVIVORS ON THE PITCH!'
+            : 'OVERTIME DEADLOCK! SPLIT POINTS AT THE HORN!';
+        createPost(
+          'neutral',
+          `${drawFlavor} S${arc.season} W${arc.week} goes in the books as an official draw (${tiedTags}) after ${arc.durationSeconds}s!`,
+          '#OfficialDraw',
+          360,
+        );
+        const reactingFaction = arc.tiedFactions[0] ?? 'rock';
+        createPost(
+          reactingFaction,
+          `Wild finish — we take the +1 draw point and reset for the next battle. Unbelievable clash!`,
+          `#${FACTIONS[reactingFaction].shortCode}`,
+          145,
+        );
+        createPost(
+          'neutral',
+          `Fantasy wire: no win bonus on a draw, yet ${arc.mvp.name} still puts up ${arc.mvp.fantasyPoints} pts (${arc.mvp.eliminations} elims).`,
+          '#RPSFantasy',
+          170,
+        );
+      } else {
+        const wMeta = FACTIONS[arc.winner];
+        const fallbackThird =
+          arc.thirdPlace ?? FACTION_LIST.find((f) => f !== arc.winner) ?? 'scissors';
+        const lMeta = FACTIONS[fallbackThird];
+        createPost(
+          arc.winner,
+          `${wMeta.teamName.toUpperCase()} TAKE THE CROWN! ${arc.mvp.name} with ${arc.mvp.eliminations} elims is pure Eternal League greatness!`,
+          `#${wMeta.shortCode}Wins`,
+          380,
+        );
+        createPost(
+          fallbackThird,
+          `Tough finish for ${lMeta.teamName} in ${arc.durationSeconds}s. Trusting ${ctx.coaches[fallbackThird].name} to adapt for next match.`,
+          '#BounceBack',
+          95,
+        );
+        createPost(
+          'neutral',
+          `Post-match desk heating up: ${arc.mvp.name} drops ${arc.mvp.fantasyPoints} fantasy pts in S${arc.season} W${arc.week}.`,
+          '#RPSFantasy',
+          180,
+        );
+      }
     }
 
     return posts;

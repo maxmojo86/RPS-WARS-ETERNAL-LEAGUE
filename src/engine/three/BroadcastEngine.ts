@@ -293,6 +293,7 @@ export class BroadcastEngine {
       snapshot.phase,
       snapshot.counts,
       snapshot.lastWinner,
+      snapshot.lastMatchWasDraw,
     );
 
     // Ensure 3D rigs exist for all 33 athletes

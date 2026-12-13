@@ -17,7 +17,7 @@ export class SpeechManager {
   private queue: CommentaryLine[] = [];
   private voices: SpeechSynthesisVoice[] = [];
   private callbacks: SpeechCallbacks = {};
-  private fallbackTimer: number | null = null;
+  private fallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private currentLine: CommentaryLine | null = null;
 
   constructor(callbacks?: SpeechCallbacks) {
@@ -53,7 +53,7 @@ export class SpeechManager {
 
   private stopSpeechOnly(): void {
     if (this.fallbackTimer !== null) {
-      window.clearTimeout(this.fallbackTimer);
+      globalThis.clearTimeout(this.fallbackTimer);
       this.fallbackTimer = null;
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -153,7 +153,7 @@ export class SpeechManager {
           if (settled) return;
           settled = true;
           if (this.fallbackTimer !== null) {
-            window.clearTimeout(this.fallbackTimer);
+            globalThis.clearTimeout(this.fallbackTimer);
             this.fallbackTimer = null;
           }
           this.speaking = false;
@@ -167,7 +167,7 @@ export class SpeechManager {
         window.speechSynthesis.speak(utter);
 
         // Safety watchdog in case a browser stalls onend
-        this.fallbackTimer = window.setTimeout(finish, estimatedMs + 2500);
+        this.fallbackTimer = globalThis.setTimeout(finish, estimatedMs + 2500);
         return;
       } catch {
         // Fallback to timed visual speaking animation
@@ -175,7 +175,7 @@ export class SpeechManager {
     }
 
     // Visual-only commentator cadence (animates 3D commentators & subtitles even when muted)
-    this.fallbackTimer = window.setTimeout(() => {
+    this.fallbackTimer = globalThis.setTimeout(() => {
       this.fallbackTimer = null;
       this.speaking = false;
       this.currentLine = null;

@@ -1,5 +1,7 @@
 export type FactionId = 'rock' | 'paper' | 'scissors';
 
+export type DrawReason = 'arena_wipeout' | 'time_limit' | null;
+
 export type CoachTacticId =
   | 'blitz_rush'
   | 'phalanx_shield'
@@ -95,6 +97,7 @@ export interface CoachState {
   recentResults: Array<{
     matchId: string;
     won: boolean;
+    drew?: boolean;
     eliminations: number;
     survivors: number;
     duration: number;
@@ -107,9 +110,10 @@ export interface FactionStanding {
   shortCode: string;
   matches: number;
   wins: number;
+  draws: number;
   secondPlaces: number;
   thirdPlaces: number;
-  points: number; // 3 for win, 1 for 2nd, 0 for 3rd
+  points: number; // Decisive: 3 win / 1 2nd / 0 3rd. Draw: 1 pt to each drawn faction, 0 to previously eliminated faction.
   eliminations: number;
   losses: number;
   survivorsTotal: number;
@@ -135,14 +139,18 @@ export interface EliminationEvent {
 
 export interface MatchArchiveRecord {
   id: string;
+  seed: number;
   season: number;
   week: number;
   matchInWeek: number;
   timestamp: number;
   simulatedOffline: boolean;
-  winner: FactionId;
-  runnerUp: FactionId;
-  thirdPlace: FactionId;
+  isDraw: boolean;
+  drawReason: DrawReason;
+  tiedFactions: FactionId[];
+  winner: FactionId | null;
+  runnerUp: FactionId | null;
+  thirdPlace: FactionId | null;
   durationSeconds: number;
   overtimeTriggered: boolean;
   finalCounts: Record<FactionId, number>;
@@ -195,12 +203,13 @@ export interface HistoricalMilestone {
   timestamp: number;
   season: number;
   week: number;
-  category: 'streak' | 'upset' | 'mvp' | 'season_champ' | 'rivalry';
+  category: 'streak' | 'upset' | 'mvp' | 'season_champ' | 'rivalry' | 'draw';
   summary: string;
 }
 
 export interface CommentatorMemory {
   totalMatchesCalled: number;
+  allTimeDraws: number;
   factionAllTimeWins: Record<FactionId, number>;
   seasonChampions: Array<{ season: number; winner: FactionId; points: number }>;
   longestWinStreak: { faction: FactionId; streak: number; season: number } | null;
@@ -282,13 +291,14 @@ export interface OfflineCatchupReport {
 
 export interface LiveMatchSnapshot {
   matchId: string;
+  seed: number;
   season: number;
   week: number;
   matchInWeek: number;
   phase: BroadcastPhase;
   phaseCountdown: number; // seconds left in pre_match or post_match
   matchClock: number;     // seconds elapsed in live_match
-  overtimeRadius: number; // 0 if normal, shrinks when > 45s
+  overtimeRadius: number; // 0 if normal, shrinks when > 36s
   overtimeActive: boolean;
   crowdHype: number;      // 0-100
   counts: Record<FactionId, number>;
@@ -296,6 +306,7 @@ export interface LiveMatchSnapshot {
   athletes: LiveAthleteState[];
   recentEliminations: EliminationEvent[];
   lastWinner: FactionId | null;
+  lastMatchWasDraw: boolean;
   lastArchive: MatchArchiveRecord | null;
   activeSpeaker: CommentatorId | null;
   activeLine: CommentaryLine | null;

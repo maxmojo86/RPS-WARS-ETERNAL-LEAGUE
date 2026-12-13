@@ -151,7 +151,7 @@ export default function App() {
             </nav>
           </div>
 
-          {/* Post-Match Winner & MVP Lower-Banner (non-obstructive upper-center) */}
+          {/* Post-Match Winner / Draw & MVP Lower-Banner (non-obstructive upper-center) */}
           {uiState.snapshot.phase === 'post_match' &&
             uiState.snapshot.lastArchive && (
               <div className="fixed top-4 left-1/2 -translate-x-1/2 hidden lg:flex items-center gap-4 px-5 py-2.5 rounded-lg bg-[#0b111e]/92 border border-slate-700/85 shadow-xl pointer-events-auto">
@@ -161,14 +161,23 @@ export default function App() {
                     {uiState.snapshot.lastArchive.week} Final · Analyst Desk Live
                   </div>
                   <div className="font-display text-xl font-extrabold tracking-wide text-white flex items-center gap-2">
-                    <span
-                      style={{
-                        color:
-                          FACTIONS[uiState.snapshot.lastArchive.winner].primaryHex,
-                      }}
-                    >
-                      {FACTIONS[uiState.snapshot.lastArchive.winner].teamName}
-                    </span>
+                    {uiState.snapshot.lastArchive.isDraw ||
+                    uiState.snapshot.lastArchive.winner === null ? (
+                      <span className="text-slate-200">
+                        {uiState.snapshot.lastArchive.drawReason === 'arena_wipeout'
+                          ? 'Arena Wipeout Draw'
+                          : 'Official Draw'}
+                      </span>
+                    ) : (
+                      <span
+                        style={{
+                          color:
+                            FACTIONS[uiState.snapshot.lastArchive.winner].primaryHex,
+                        }}
+                      >
+                        {FACTIONS[uiState.snapshot.lastArchive.winner].teamName}
+                      </span>
+                    )}
                     <span className="text-slate-500 text-sm font-sans font-normal">
                       · MVP {uiState.snapshot.lastArchive.mvp.name} (
                       {uiState.snapshot.lastArchive.mvp.eliminations}K)

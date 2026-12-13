@@ -24,6 +24,7 @@ export interface PersistedLeagueBundle {
 class EternalLeagueDB {
   private dbPromise: Promise<IDBDatabase | null> | null = null;
   private memoryFallback = new Map<string, unknown>();
+  private resetGeneration = 0;
 
   private open(): Promise<IDBDatabase | null> {
     if (this.dbPromise) return this.dbPromise;
@@ -77,7 +78,9 @@ class EternalLeagueDB {
   }
 
   private async putKV<T>(key: string, value: T): Promise<void> {
+    const gen = this.resetGeneration;
     const db = await this.open();
+    if (gen !== this.resetGeneration) return;
     if (!db) {
       this.memoryFallback.set(key, value);
       return;
@@ -142,10 +145,33 @@ class EternalLeagueDB {
       return null;
     }
 
+    // Backward-compatible normalization for existing saved universes
+    for (const faction of ['rock', 'paper', 'scissors'] as const) {
+      const standing = leagueState.standings?.[faction];
+      if (standing && typeof standing.draws !== 'number') {
+        standing.draws = 0;
+      }
+    }
+
+    if (typeof commentatorMemory.allTimeDraws !== 'number') {
+      commentatorMemory.allTimeDraws = 0;
+    }
+
+    const normalizedMatches: MatchArchiveRecord[] = matches.map((m) => {
+      const isDraw = Boolean(m.isDraw || m.winner === null);
+      return {
+        ...m,
+        seed: typeof m.seed === 'number' ? m.seed : 0,
+        isDraw,
+        drawReason: m.drawReason ?? (isDraw ? 'arena_wipeout' : null),
+        tiedFactions: Array.isArray(m.tiedFactions) ? m.tiedFactions : [],
+      };
+    });
+
     return {
       leagueState,
       athletes,
-      matches,
+      matches: normalizedMatches,
       commentatorMemory,
       fantasyState,
     };
@@ -158,19 +184,29 @@ class EternalLeagueDB {
     fantasyState: FantasyRosterState,
     newMatches: MatchArchiveRecord[] = [],
   ): Promise<void> {
+    const gen = this.resetGeneration;
     const stampedLeague: LeaguePersistentState = {
       ...leagueState,
       lastSavedAt: Date.now(),
     };
 
     const db = await this.open();
+    if (gen !== this.resetGeneration) return;
     if (!db) {
       this.memoryFallback.set('leagueState', stampedLeague);
       this.memoryFallback.set('commentatorMemory', commentatorMemory);
       this.memoryFallback.set('fantasyState', fantasyState);
       this.memoryFallback.set('athletes', athletes);
       const existing = (this.memoryFallback.get('matches') as MatchArchiveRecord[]) ?? [];
-      this.memoryFallback.set('matches', [...newMatches, ...existing].slice(0, 120));
+      const seen = new Set<string>();
+      const deduped: MatchArchiveRecord[] = [];
+      for (const m of [...newMatches, ...existing]) {
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          deduped.push(m);
+        }
+      }
+      this.memoryFallback.set('matches', deduped.slice(0, 120));
       return;
     }
 
@@ -210,6 +246,7 @@ class EternalLeagueDB {
   }
 
   public async resetAll(): Promise<void> {
+    this.resetGeneration += 1;
     this.memoryFallback.clear();
     const db = await this.open();
     if (!db) return;

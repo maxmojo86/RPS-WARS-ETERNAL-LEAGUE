@@ -73,14 +73,21 @@ export const ScorebugHUD: React.FC<ScorebugHUDProps> = ({
             const meta = FACTIONS[fid];
             const alive = snapshot.counts[fid];
             const elims = snapshot.eliminations[fid];
-            const isWinner = snapshot.phase === 'post_match' && snapshot.lastWinner === fid;
+            const isWinner =
+              snapshot.phase === 'post_match' &&
+              !snapshot.lastMatchWasDraw &&
+              snapshot.lastWinner === fid;
+            const isTiedDraw =
+              snapshot.phase === 'post_match' &&
+              snapshot.lastMatchWasDraw &&
+              Boolean(snapshot.lastArchive?.tiedFactions.includes(fid));
             const wiped = alive === 0;
 
             return (
               <div
                 key={fid}
                 className={`px-3 py-2 transition-opacity ${
-                  wiped ? 'opacity-45 bg-slate-950/60' : 'bg-[#0b111e]/90'
+                  wiped && !isTiedDraw ? 'opacity-45 bg-slate-950/60' : 'bg-[#0b111e]/90'
                 }`}
               >
                 <div className="flex items-center justify-between">
@@ -104,6 +111,11 @@ export const ScorebugHUD: React.FC<ScorebugHUDProps> = ({
                     style={{ color: meta.primaryHex }}
                   >
                     Winner
+                  </div>
+                )}
+                {isTiedDraw && (
+                  <div className="mt-1 text-[10px] font-bold tracking-wide uppercase text-slate-300">
+                    Draw (+1)
                   </div>
                 )}
               </div>

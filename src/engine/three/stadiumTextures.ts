@@ -130,8 +130,9 @@ export class DynamicRibbonBoard {
     phase: BroadcastPhase,
     counts: Record<FactionId, number>,
     winner: FactionId | null,
+    isDraw = false,
   ): void {
-    const sig = `${season}_${week}_${phase}_${counts.rock}_${counts.paper}_${counts.scissors}_${winner}`;
+    const sig = `${season}_${week}_${phase}_${counts.rock}_${counts.paper}_${counts.scissors}_${winner}_${isDraw}`;
     if (sig === this.lastSignature) return;
     this.lastSignature = sig;
 
@@ -140,7 +141,11 @@ export class DynamicRibbonBoard {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     // Top & bottom glowing trim
-    const accent = winner ? FACTIONS[winner].primaryHex : '#38BDF8';
+    const accent = isDraw
+      ? '#94A3B8'
+      : winner
+        ? FACTIONS[winner].primaryHex
+        : '#38BDF8';
     ctx.fillStyle = accent;
     ctx.fillRect(0, 0, canvas.width, 8);
     ctx.fillRect(0, canvas.height - 8, canvas.width, 8);
@@ -148,7 +153,12 @@ export class DynamicRibbonBoard {
     ctx.font = '700 44px "Barlow Condensed", sans-serif';
     ctx.textBaseline = 'middle';
 
-    if (phase === 'post_match' && winner) {
+    if (phase === 'post_match' && (isDraw || winner === null)) {
+      ctx.fillStyle = '#E2E8F0';
+      ctx.fillText('OFFICIAL DRAW · POINTS SPLIT', 28, 66);
+      ctx.fillStyle = '#94A3B8';
+      ctx.fillText(`SEASON ${season} WEEK ${week} FINAL`, 590, 66);
+    } else if (phase === 'post_match' && winner) {
       ctx.fillStyle = FACTIONS[winner].primaryHex;
       ctx.fillText(
         `VICTORY · ${FACTIONS[winner].teamName.toUpperCase()}`,

@@ -158,12 +158,17 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
               </div>
               <button
                 type="button"
+                disabled={uiState.fastForwarding}
                 onClick={() => onFastForward(3)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-100 transition-colors cursor-pointer whitespace-nowrap"
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 text-xs font-medium transition-colors whitespace-nowrap ${
+                  uiState.fastForwarding
+                    ? 'bg-slate-900 text-slate-500 cursor-not-allowed'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-100 cursor-pointer'
+                }`}
                 title="Run 3 full AI matches immediately to advance the season"
               >
                 <FastForward className="w-3.5 h-3.5 text-sky-400" />
-                <span>Sim +3 Matches</span>
+                <span>{uiState.fastForwarding ? 'Simulating...' : 'Sim +3 Matches'}</span>
               </button>
             </div>
 
@@ -175,6 +180,7 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                     <th className="py-2 px-3 font-medium">Faction</th>
                     <th className="py-2 px-2 font-medium text-right">MP</th>
                     <th className="py-2 px-2 font-medium text-right">W</th>
+                    <th className="py-2 px-2 font-medium text-right">D</th>
                     <th className="py-2 px-2 font-medium text-right">Elims</th>
                     <th className="py-2 px-2 font-medium text-right">Streak</th>
                     <th className="py-2 px-3 font-medium text-right">Pts</th>
@@ -210,6 +216,9 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                           {st.wins}
                         </td>
                         <td className="py-2.5 px-2 text-right font-mono-num text-slate-300">
+                          {st.draws ?? 0}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono-num text-slate-300">
                           {st.eliminations}
                         </td>
                         <td className="py-2.5 px-2 text-right font-mono-num text-slate-300">
@@ -224,6 +233,9 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                 </tbody>
               </table>
             </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Scoring: Win +3 pts · Runner-Up +1 pt · 3rd 0 pts. Explicit Draws (arena wipeout or overtime cap): +1 pt and +1 Draw to each tied faction (win streaks reset); 0 pts to prior-eliminated factions.
+            </p>
 
             {/* Adaptive AI Coaches */}
             <div className="space-y-2.5">
@@ -416,7 +428,7 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                   Fantasy Roster Manager
                 </h2>
                 <p className="text-xs text-slate-400">
-                  Draft up to 6 athletes · Captain earns 2x points · Drafted athletes show green pitch rings
+                  Draft up to 6 athletes · +6/elim, +4/clutch, +8 win (0 on draws), +10 survive · Captain 2x
                 </p>
               </div>
               <div className="text-right shrink-0">
@@ -731,6 +743,12 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                   )}
                 </div>
                 <div>
+                  All-Time Draws:{' '}
+                  <span className="font-mono-num text-slate-100">
+                    {memory.allTimeDraws ?? 0}
+                  </span>
+                </div>
+                <div>
                   Single-Match Elimination Record:{' '}
                   {memory.highestSingleMatchElims ? (
                     <span className="font-mono-num text-sky-300">
@@ -797,7 +815,12 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                 <div className="space-y-2">
                   {matches.slice(0, 25).map((m) => {
                     const expanded = expandedMatchId === m.id;
-                    const winMeta = FACTIONS[m.winner];
+                    const isDraw = m.isDraw || m.winner === null;
+                    const winMeta = m.winner ? FACTIONS[m.winner] : null;
+                    const tiedLabel =
+                      m.tiedFactions && m.tiedFactions.length > 0
+                        ? m.tiedFactions.map((f) => FACTIONS[f].shortCode).join('/')
+                        : 'All';
                     return (
                       <div
                         key={m.id}
@@ -815,9 +838,15 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                               <span className="font-mono-num text-slate-400">
                                 S{m.season} W{m.week} M{m.matchInWeek}
                               </span>
-                              <span style={{ color: winMeta.primaryHex }}>
-                                {winMeta.teamName} Won
-                              </span>
+                              {isDraw || !winMeta ? (
+                                <span className="text-slate-200">
+                                  Draw ({tiedLabel})
+                                </span>
+                              ) : (
+                                <span style={{ color: winMeta.primaryHex }}>
+                                  {winMeta.teamName} Won
+                                </span>
+                              )}
                               {m.simulatedOffline && (
                                 <span className="text-[10px] text-slate-400">
                                   · Offline Sim

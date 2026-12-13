@@ -6,6 +6,7 @@ import {
   CommentatorMemory,
   EliminationEvent,
   FactionId,
+  FactionStanding,
   FantasyRosterState,
   LeaguePersistentState,
   LiveMatchSnapshot,
@@ -18,8 +19,16 @@ import { ProceduralCommentaryProvider } from './commentary/proceduralProvider';
 import { SpeechManager } from './commentary/speechManager';
 import { CommentaryContext, ICommentaryProvider } from './commentary/types';
 import { leagueDB } from './persistence/db';
-import { BattleSimulation, runHeadlessMatch } from './simulation/battleSim';
+import {
+  BattleSimulation,
+  runHeadlessMatch,
+  SIM_FIXED_DT,
+} from './simulation/battleSim';
 import { adaptCoachAfterMatch } from './simulation/coachAI';
+import {
+  calculateAthleteMatchFantasyPoints,
+  calculateRosterAthleteFantasyAward,
+} from './simulation/fantasyScoring';
 import {
   buildUpcomingSchedule,
   createInitialAthletes,
@@ -27,11 +36,45 @@ import {
   createInitialFantasyState,
   createInitialLeagueState,
   createInitialStandings,
+  createStableMatchId,
   FACTION_LIST,
   FACTIONS,
   MATCHES_PER_WEEK,
   WEEKS_PER_SEASON,
 } from './simulation/leagueData';
+
+/**
+ * Authoritative Standings & Draw Scoring Rules for RPS Wars: The Eternal League.
+ *
+ * Decisive Match (1 surviving faction):
+ * - Winner:     +3 standings points, wins + 1, winStreak + 1
+ * - Runner-up:  +1 standings point, secondPlaces + 1, losses + 1, winStreak = 0
+ * - Third:      0 standings points, thirdPlaces + 1, losses + 1, winStreak = 0
+ *
+ * Explicit Draw (complete arena wipeout or overtime stalemate cap):
+ * - Tied factions (in archive.tiedFactions):
+ *     +1 standings point, draws + 1, winStreak = 0
+ * - Prior-eliminated faction (not in archive.tiedFactions):
+ *     0 standings points, thirdPlaces + 1, losses + 1, winStreak = 0
+ * - Fantasy scoring on a draw:
+ *     Match Win bonus (+8) is 0 for all athletes. Eliminations (+6),
+ *     clutch bonuses (+4), and survival points (+10 if alive, else floor(eliminatedAt / 8))
+ *     remain active, with Captain 2x applied as usual.
+ */
+export const LEAGUE_SCORING_RULES = {
+  DECISIVE_WIN_POINTS: 3,
+  DECISIVE_SECOND_POINTS: 1,
+  DECISIVE_THIRD_POINTS: 0,
+  DRAW_TIED_POINTS: 1,
+  DRAW_ELIMINATED_POINTS: 0,
+} as const;
+
+export interface MatchCommitResult {
+  committed: boolean;
+  fantasyEarned: number;
+  seasonChamp: { season: number; champion: FactionId } | null;
+  commentaryStandings: Record<FactionId, FactionStanding>;
+}
 
 export interface LeagueUIState {
   ready: boolean;
@@ -43,6 +86,7 @@ export interface LeagueUIState {
   snapshot: LiveMatchSnapshot;
   simSpeed: number;
   paused: boolean;
+  fastForwarding: boolean;
   voiceEnabled: boolean;
   sfxEnabled: boolean;
   catchupReport: OfflineCatchupReport | null;
@@ -52,6 +96,8 @@ type StateListener = (state: LeagueUIState) => void;
 
 const PRE_MATCH_SECONDS = 5.5;
 const POST_MATCH_SECONDS = 24.0;
+const MAX_RENDER_FRAME_DT = 0.1;
+const MAX_FIXED_STEPS_PER_FRAME = 12;
 
 export class LeagueController {
   private leagueState: LeaguePersistentState;
@@ -61,11 +107,15 @@ export class LeagueController {
   private fantasy: FantasyRosterState;
 
   private sim: BattleSimulation;
+  private simAccumulator = 0;
   private phase: BroadcastPhase = 'pre_match';
   private phaseCountdown = PRE_MATCH_SECONDS;
   private simSpeed = 1;
   private paused = false;
   private ready = false;
+  private fastForwardInProgress = false;
+  private currentMatchFinalized = false;
+  private finalizedMatchIds = new Set<string>();
 
   private commentaryProvider: ICommentaryProvider = new ProceduralCommentaryProvider();
   private speechManager: SpeechManager;
@@ -80,6 +130,7 @@ export class LeagueController {
   private socialPosts: SocialPost[] = [];
   private recentElims: EliminationEvent[] = [];
   private lastWinner: FactionId | null = null;
+  private lastMatchWasDraw = false;
   private lastArchive: MatchArchiveRecord | null = null;
   private lastColorCallTime = 0;
   private lastElimCallTime = -5;
@@ -124,6 +175,7 @@ export class LeagueController {
   public getSnapshot(): LiveMatchSnapshot {
     return {
       matchId: this.sim.matchId,
+      seed: this.sim.seed,
       season: this.leagueState.season,
       week: this.leagueState.week,
       matchInWeek: this.leagueState.matchInWeek,
@@ -138,6 +190,7 @@ export class LeagueController {
       athletes: this.sim.athletes,
       recentEliminations: this.recentElims,
       lastWinner: this.lastWinner,
+      lastMatchWasDraw: this.lastMatchWasDraw,
       lastArchive: this.lastArchive,
       activeSpeaker: this.activeSpeaker,
       activeLine: this.activeLine,
@@ -165,6 +218,7 @@ export class LeagueController {
       snapshot: this.getSnapshot(),
       simSpeed: this.simSpeed,
       paused: this.paused,
+      fastForwarding: this.fastForwardInProgress,
       voiceEnabled: this.speechManager.isEnabled(),
       sfxEnabled: this.audioEngine.isEnabled(),
       catchupReport: this.catchupReport,
@@ -176,12 +230,17 @@ export class LeagueController {
     this.listeners.forEach((l) => l(state));
   }
 
-  private getCommentaryContext(): CommentaryContext {
+  private getCommentaryContext(
+    standingsOverride?: Record<FactionId, FactionStanding>,
+    seasonOverride?: number,
+    weekOverride?: number,
+    matchInWeekOverride?: number,
+  ): CommentaryContext {
     return {
-      season: this.leagueState.season,
-      week: this.leagueState.week,
-      matchInWeek: this.leagueState.matchInWeek,
-      standings: this.leagueState.standings,
+      season: seasonOverride ?? this.leagueState.season,
+      week: weekOverride ?? this.leagueState.week,
+      matchInWeek: matchInWeekOverride ?? this.leagueState.matchInWeek,
+      standings: standingsOverride ?? this.leagueState.standings,
       coaches: this.leagueState.coaches,
       athletes: this.athletes,
       memory: this.memory,
@@ -208,14 +267,24 @@ export class LeagueController {
       this.memory = persisted.commentatorMemory;
       this.fantasy = persisted.fantasyState;
 
+      this.finalizedMatchIds.clear();
+      for (const m of this.matches) {
+        this.finalizedMatchIds.add(m.id);
+      }
+
       // Offline catch-up simulation if user was away >= 90 seconds
       const elapsedMs = Date.now() - (this.leagueState.lastSavedAt || Date.now());
       if (elapsedMs >= 90_000) {
         const missedMatches = Math.min(12, Math.max(1, Math.floor(elapsedMs / 120_000)));
-        this.catchupReport = await this.simulateOfflineBatch(
-          missedMatches,
-          Math.round(elapsedMs / 60_000),
-        );
+        this.fastForwardInProgress = true;
+        try {
+          this.catchupReport = await this.simulateOfflineBatch(
+            missedMatches,
+            Math.round(elapsedMs / 60_000),
+          );
+        } finally {
+          this.fastForwardInProgress = false;
+        }
       }
     } else {
       await leagueDB.saveBundle(
@@ -237,13 +306,48 @@ export class LeagueController {
     this.notify();
   }
 
-  public async fastForwardMatches(count: number): Promise<void> {
-    const clamped = Math.max(1, Math.min(10, count));
-    const report = await this.simulateOfflineBatch(clamped, 0);
-    this.catchupReport = report;
-    this.speechManager.clearQueue();
-    this.startNewPreMatch();
+  /**
+   * Simulates N upcoming matches headlessly at fixed 30Hz.
+   * Serialized via fastForwardInProgress lock so concurrent triggers cannot overlap.
+   */
+  public async fastForwardMatches(count: number): Promise<boolean> {
+    if (this.fastForwardInProgress) {
+      return false;
+    }
+    this.fastForwardInProgress = true;
     this.notify();
+
+    try {
+      const clamped = Math.max(1, Math.min(10, count));
+      const report = await this.simulateOfflineBatch(clamped, 0);
+      this.catchupReport = report;
+      this.speechManager.clearQueue();
+      this.startNewPreMatch();
+      return true;
+    } finally {
+      this.fastForwardInProgress = false;
+      this.notify();
+    }
+  }
+
+  public isFastForwardInProgress(): boolean {
+    return this.fastForwardInProgress;
+  }
+
+  private getStableMatchIdForCurrentSlot(): string {
+    const baseId = createStableMatchId(
+      this.leagueState.season,
+      this.leagueState.week,
+      this.leagueState.matchInWeek,
+    );
+    if (!this.finalizedMatchIds.has(baseId)) {
+      return baseId;
+    }
+    let suffix = 2;
+    while (this.finalizedMatchIds.has(`${baseId}-R${suffix}`)) {
+      suffix += 1;
+    }
+    return `${baseId}-R${suffix}`;
   }
 
   private async simulateOfflineBatch(
@@ -255,7 +359,7 @@ export class LeagueController {
     let totalFantasyEarned = 0;
 
     for (let i = 0; i < matchCount; i++) {
-      const matchId = `m_${Date.now()}_${this.leagueState.totalMatchesCompleted + 1}`;
+      const matchId = this.getStableMatchIdForCurrentSlot();
       const { sim, archive } = runHeadlessMatch(
         matchId,
         this.leagueState.season,
@@ -265,12 +369,14 @@ export class LeagueController {
         this.leagueState.coaches,
       );
 
-      const { fantasyEarned, seasonChamp } = this.commitMatchResults(sim, archive);
-      totalFantasyEarned += fantasyEarned;
-      if (seasonChamp) {
-        seasonTransitions.push(seasonChamp);
+      const commitRes = this.commitMatchResults(sim, archive);
+      if (commitRes.committed) {
+        totalFantasyEarned += commitRes.fantasyEarned;
+        if (commitRes.seasonChamp) {
+          seasonTransitions.push(commitRes.seasonChamp);
+        }
+        createdRecords.push(archive);
       }
-      createdRecords.push(archive);
     }
 
     await leagueDB.saveBundle(
@@ -283,7 +389,7 @@ export class LeagueController {
 
     return {
       elapsedMinutes,
-      matchesSimulated: matchCount,
+      matchesSimulated: createdRecords.length,
       records: createdRecords,
       fantasyPointsEarned: totalFantasyEarned,
       seasonTransitions,
@@ -291,7 +397,7 @@ export class LeagueController {
   }
 
   private createSimulationForCurrentSlot(): BattleSimulation {
-    const matchId = `m_${Date.now()}_${this.leagueState.totalMatchesCompleted + 1}`;
+    const matchId = this.getStableMatchIdForCurrentSlot();
     return new BattleSimulation(
       matchId,
       this.leagueState.season,
@@ -304,10 +410,13 @@ export class LeagueController {
 
   private startNewPreMatch(): void {
     this.sim = this.createSimulationForCurrentSlot();
+    this.simAccumulator = 0;
+    this.currentMatchFinalized = false;
     this.phase = 'pre_match';
     this.phaseCountdown = PRE_MATCH_SECONDS;
     this.recentElims = [];
     this.lastWinner = null;
+    this.lastMatchWasDraw = false;
     this.lastColorCallTime = 0;
     this.lastElimCallTime = -5;
     this.postMatchPanelLines = [];
@@ -323,23 +432,25 @@ export class LeagueController {
   }
 
   public skipPhase(): void {
+    if (this.fastForwardInProgress) return;
+
     if (this.phase === 'pre_match') {
       this.beginLiveMatch();
     } else if (this.phase === 'post_match') {
       this.speechManager.clearQueue();
       this.startNewPreMatch();
     } else if (this.phase === 'live_match') {
-      // Fast-complete current live match
-      let guard = 0;
-      while (!this.sim.finished && guard < 2400) {
-        this.sim.step(1 / 30);
-        guard += 1;
+      // Complete current live match using the exact fixed 30Hz step loop
+      while (!this.sim.finished) {
+        this.sim.stepFixed();
       }
+      this.simAccumulator = 0;
       this.concludeLiveMatch();
     }
   }
 
   private beginLiveMatch(): void {
+    this.simAccumulator = 0;
     this.phase = 'live_match';
     this.phaseCountdown = 0;
     this.audioEngine.playWhistle();
@@ -348,28 +459,36 @@ export class LeagueController {
 
   /**
    * Called every render frame by BroadcastEngine.
+   * Uses a fixed 30Hz timestep accumulator so rendering frame rate, camera selection,
+   * and simulation speed NEVER alter simulation outcomes.
    */
   public tick(dt: number): void {
-    if (!this.ready || this.paused) return;
+    if (!this.ready || this.paused || this.fastForwardInProgress) return;
 
-    const scaledDt = dt * this.simSpeed;
+    const clampedDt = Math.min(MAX_RENDER_FRAME_DT, Math.max(0, dt));
 
     if (this.phase === 'pre_match') {
-      this.phaseCountdown -= dt;
+      this.phaseCountdown -= clampedDt;
       if (this.phaseCountdown <= 0) {
         this.beginLiveMatch();
       }
     } else if (this.phase === 'live_match') {
-      // Sub-step physics at high speeds for stability
-      const subSteps = Math.max(1, Math.ceil(this.simSpeed));
-      const subDt = scaledDt / subSteps;
+      this.simAccumulator += clampedDt * this.simSpeed;
 
-      for (let s = 0; s < subSteps; s++) {
-        const res = this.sim.step(subDt);
+      let steps = 0;
+      while (
+        this.simAccumulator >= SIM_FIXED_DT &&
+        !this.sim.finished &&
+        steps < MAX_FIXED_STEPS_PER_FRAME
+      ) {
+        this.simAccumulator -= SIM_FIXED_DT;
+        steps += 1;
+        const res = this.sim.stepFixed();
         if (res.newEliminations.length > 0) {
           this.handleLiveEliminations(res.newEliminations);
         }
         if (res.finished) {
+          this.simAccumulator = 0;
           this.concludeLiveMatch();
           break;
         }
@@ -393,8 +512,8 @@ export class LeagueController {
 
       this.audioEngine.updateCrowdHype(this.sim.crowdHype);
     } else if (this.phase === 'post_match') {
-      this.phaseCountdown -= dt;
-      this.postMatchLineTimer += dt;
+      this.phaseCountdown -= clampedDt;
+      this.postMatchLineTimer += clampedDt;
 
       // Step through the 3-analyst post-match debate turns
       if (
@@ -413,7 +532,7 @@ export class LeagueController {
     }
 
     // Throttle React HUD notifications to ~12 Hz so UI stays razor-smooth without overhead
-    this.uiNotifyAccum += dt;
+    this.uiNotifyAccum += clampedDt;
     if (this.uiNotifyAccum >= 0.085) {
       this.uiNotifyAccum = 0;
       this.notify();
@@ -449,14 +568,29 @@ export class LeagueController {
   }
 
   private concludeLiveMatch(): void {
-    this.phase = 'post_match';
-    this.phaseCountdown = POST_MATCH_SECONDS;
-    this.lastWinner = this.sim.winner ?? 'rock';
+    // Strictly refuse to finalise unfinished matches or commit the same match twice
+    if (!this.sim.finished || this.currentMatchFinalized) {
+      return;
+    }
 
     const preliminaryArchive = this.sim.buildArchiveRecord(false, []);
-    this.commitMatchResults(this.sim, preliminaryArchive);
+    const commitRes = this.commitMatchResults(this.sim, preliminaryArchive);
+    if (!commitRes.committed) {
+      return;
+    }
 
-    const ctx = this.getCommentaryContext();
+    this.currentMatchFinalized = true;
+    this.phase = 'post_match';
+    this.phaseCountdown = POST_MATCH_SECONDS;
+    this.lastWinner = preliminaryArchive.winner;
+    this.lastMatchWasDraw = preliminaryArchive.isDraw;
+
+    const ctx = this.getCommentaryContext(
+      commitRes.commentaryStandings,
+      preliminaryArchive.season,
+      preliminaryArchive.week,
+      preliminaryArchive.matchInWeek,
+    );
     const victoryLine = this.commentaryProvider.generateVictoryCall(
       preliminaryArchive,
       ctx,
@@ -502,26 +636,63 @@ export class LeagueController {
     this.notify();
   }
 
-  private commitMatchResults(
+  /**
+   * Authoritative match finalisation entry point.
+   * Guarantees:
+   * - Unfinished simulations are rejected and never archived.
+   * - Each completed match ID is committed at most once.
+   * - Explicit draws are recorded honestly without fabricating a winning faction.
+   * - Fantasy scoring uses the single authoritative calculation module.
+   */
+  public commitMatchResults(
     sim: BattleSimulation,
     archive: MatchArchiveRecord,
-  ): {
-    fantasyEarned: number;
-    seasonChamp: { season: number; champion: FactionId } | null;
-  } {
+  ): MatchCommitResult {
+    if (!sim.finished) {
+      return {
+        committed: false,
+        fantasyEarned: 0,
+        seasonChamp: null,
+        commentaryStandings: this.leagueState.standings,
+      };
+    }
+
+    if (this.finalizedMatchIds.has(archive.id)) {
+      return {
+        committed: false,
+        fantasyEarned: 0,
+        seasonChamp: null,
+        commentaryStandings: this.leagueState.standings,
+      };
+    }
+
+    this.finalizedMatchIds.add(archive.id);
+
+    const isDraw = archive.isDraw || archive.winner === null;
     const winner = archive.winner;
     const runnerUp = archive.runnerUp;
     const third = archive.thirdPlace;
 
-    // 1. Update Faction Standings
+    // 1. Update Faction Standings (Explicit Decisive vs Explicit Draw Rules)
     const st = this.leagueState.standings;
     for (const f of FACTION_LIST) {
       st[f].matches += 1;
       st[f].eliminations += archive.eliminationsByFaction[f];
       st[f].survivorsTotal += archive.finalCounts[f];
-      if (f === winner) {
+
+      if (isDraw) {
+        st[f].winStreak = 0;
+        if (archive.tiedFactions.includes(f)) {
+          st[f].draws += 1;
+          st[f].points += LEAGUE_SCORING_RULES.DRAW_TIED_POINTS;
+        } else {
+          st[f].losses += 1;
+          st[f].thirdPlaces += 1;
+          st[f].points += LEAGUE_SCORING_RULES.DRAW_ELIMINATED_POINTS;
+        }
+      } else if (f === winner) {
         st[f].wins += 1;
-        st[f].points += 3;
+        st[f].points += LEAGUE_SCORING_RULES.DECISIVE_WIN_POINTS;
         st[f].winStreak += 1;
         if (st[f].winStreak > st[f].bestStreak) {
           st[f].bestStreak = st[f].winStreak;
@@ -531,15 +702,15 @@ export class LeagueController {
         st[f].winStreak = 0;
         if (f === runnerUp) {
           st[f].secondPlaces += 1;
-          st[f].points += 1;
+          st[f].points += LEAGUE_SCORING_RULES.DECISIVE_SECOND_POINTS;
         } else if (f === third) {
           st[f].thirdPlaces += 1;
+          st[f].points += LEAGUE_SCORING_RULES.DECISIVE_THIRD_POINTS;
         }
       }
     }
 
-    // 2. Update Athlete Career Stats & Fantasy Scoring
-    const perfMap = new Map(archive.topPerformers.map((p) => [p.athleteId, p]));
+    // 2. Update Athlete Career Stats & Unified Fantasy Scoring
     const fantasyBreakdown: FantasyRosterState['lastMatchBreakdown'] = [];
     let fantasyEarned = 0;
 
@@ -549,21 +720,26 @@ export class LeagueController {
 
       const survived = liveAth.alive;
       const survivalSecs = survived ? sim.clock : (liveAth.eliminatedAt ?? 0);
-      const winBonus = liveAth.faction === winner ? 8 : 0;
-      const survivalBonus = survived ? 10 : Math.floor(survivalSecs / 8);
-      const pts =
-        liveAth.matchElims * 6 +
-        survivalBonus +
-        winBonus +
-        liveAth.clutchElims * 4;
+
+      const baseScore = calculateAthleteMatchFantasyPoints({
+        faction: liveAth.faction,
+        matchElims: liveAth.matchElims,
+        clutchElims: liveAth.clutchElims,
+        alive: survived,
+        eliminatedAt: liveAth.eliminatedAt,
+        winner,
+        isDraw,
+      });
 
       profile.career.matchesPlayed += 1;
-      if (liveAth.faction === winner) profile.career.matchesWon += 1;
+      if (!isDraw && winner !== null && liveAth.faction === winner) {
+        profile.career.matchesWon += 1;
+      }
       profile.career.eliminations += liveAth.matchElims;
       if (!survived) profile.career.eliminatedCount += 1;
       profile.career.survivalSeconds += survivalSecs;
       profile.career.clutchElims += liveAth.clutchElims;
-      profile.career.fantasyPointsTotal += pts;
+      profile.career.fantasyPointsTotal += baseScore.totalPoints;
       if (liveAth.matchElims > profile.career.bestMatchElims) {
         profile.career.bestMatchElims = liveAth.matchElims;
       }
@@ -573,25 +749,24 @@ export class LeagueController {
       profile.career.currentKillStreak =
         liveAth.matchElims > 0 ? profile.career.currentKillStreak + liveAth.matchElims : 0;
 
-      // Check Fantasy Roster membership
+      // Check Fantasy Roster membership using unified award calculator
       if (this.fantasy.rosterIds.includes(profile.id)) {
         const isCap = this.fantasy.captainId === profile.id;
-        const finalPts = isCap ? pts * 2 : pts;
-        fantasyEarned += finalPts;
-        const reasonParts: string[] = [];
-        if (liveAth.matchElims > 0) reasonParts.push(`${liveAth.matchElims} elim`);
-        if (survived) reasonParts.push('survived');
-        if (liveAth.faction === winner) reasonParts.push('win bonus');
-        if (perfMap.has(profile.id) && archive.mvp.athleteId === profile.id) {
-          reasonParts.push('MVP');
-        }
+        const award = calculateRosterAthleteFantasyAward(baseScore, {
+          matchElims: liveAth.matchElims,
+          alive: survived,
+          isCaptain: isCap,
+          isMvp: archive.mvp.athleteId === profile.id,
+          isDraw,
+        });
+        fantasyEarned += award.points;
         fantasyBreakdown.push({
           athleteId: profile.id,
           name: profile.name,
           faction: profile.faction,
-          points: finalPts,
+          points: award.points,
           isCaptain: isCap,
-          reason: reasonParts.join(' · ') || 'participation',
+          reason: award.reason,
         });
       }
     }
@@ -612,31 +787,53 @@ export class LeagueController {
       ...this.fantasy.history,
     ].slice(0, 30);
 
-    // 3. Update Persistent Commentator Memory (Rivalries, Streaks, Records, Milestones)
+    // 3. Update Persistent Commentator Memory (Rivalries, Streaks, Draws, Records, Milestones)
     this.memory.totalMatchesCalled += 1;
-    this.memory.factionAllTimeWins[winner] += 1;
 
-    if (
-      !this.memory.longestWinStreak ||
-      st[winner].winStreak > this.memory.longestWinStreak.streak
-    ) {
-      this.memory.longestWinStreak = {
-        faction: winner,
-        streak: st[winner].winStreak,
-        season: archive.season,
-      };
-      if (st[winner].winStreak >= 3) {
-        this.memory.milestones = [
-          {
-            id: `ms_${Date.now()}_streak`,
-            timestamp: Date.now(),
-            season: archive.season,
-            week: archive.week,
-            category: 'streak' as const,
-            summary: `${FACTIONS[winner].teamName} set a new Eternal League record with ${st[winner].winStreak} consecutive victories.`,
-          },
-          ...this.memory.milestones,
-        ].slice(0, 30);
+    if (isDraw) {
+      this.memory.allTimeDraws += 1;
+      const tiedNames = archive.tiedFactions
+        .map((f) => FACTIONS[f].teamName)
+        .join(' & ');
+      this.memory.milestones = [
+        {
+          id: `ms_${archive.id}_draw`,
+          timestamp: Date.now(),
+          season: archive.season,
+          week: archive.week,
+          category: 'draw' as const,
+          summary:
+            archive.drawReason === 'arena_wipeout'
+              ? `Complete arena wipeout in S${archive.season} W${archive.week}! ${tiedNames} split the draw points with zero survivors.`
+              : `Overtime deadlock draw in S${archive.season} W${archive.week} between ${tiedNames}.`,
+        },
+        ...this.memory.milestones,
+      ].slice(0, 30);
+    } else if (winner !== null) {
+      this.memory.factionAllTimeWins[winner] += 1;
+
+      if (
+        !this.memory.longestWinStreak ||
+        st[winner].winStreak > this.memory.longestWinStreak.streak
+      ) {
+        this.memory.longestWinStreak = {
+          faction: winner,
+          streak: st[winner].winStreak,
+          season: archive.season,
+        };
+        if (st[winner].winStreak >= 3) {
+          this.memory.milestones = [
+            {
+              id: `ms_${archive.id}_streak`,
+              timestamp: Date.now(),
+              season: archive.season,
+              week: archive.week,
+              category: 'streak' as const,
+              summary: `${FACTIONS[winner].teamName} set a new Eternal League record with ${st[winner].winStreak} consecutive victories.`,
+            },
+            ...this.memory.milestones,
+          ].slice(0, 30);
+        }
       }
     }
 
@@ -654,7 +851,7 @@ export class LeagueController {
       if (archive.mvp.eliminations >= 4) {
         this.memory.milestones = [
           {
-            id: `ms_${Date.now()}_mvp`,
+            id: `ms_${archive.id}_mvp`,
             timestamp: Date.now(),
             season: archive.season,
             week: archive.week,
@@ -702,6 +899,14 @@ export class LeagueController {
       );
     }
 
+    // Snapshot standings prior to any season rollover so post-match commentary
+    // references the true end-of-season standings on Season Finales.
+    const commentaryStandings: Record<FactionId, FactionStanding> = {
+      rock: { ...st.rock },
+      paper: { ...st.paper },
+      scissors: { ...st.scissors },
+    };
+
     // 5. Archive match & Advance Infinite Season Schedule
     this.matches = [archive, ...this.matches].slice(0, 120);
     this.leagueState.totalMatchesCompleted += 1;
@@ -715,6 +920,7 @@ export class LeagueController {
         // Crown Season Champion and launch next infinite season!
         const champ = [...FACTION_LIST].sort((a, b) => {
           if (st[b].points !== st[a].points) return st[b].points - st[a].points;
+          if (st[b].wins !== st[a].wins) return st[b].wins - st[a].wins;
           return st[b].eliminations - st[a].eliminations;
         })[0];
         const champPts = st[champ].points;
@@ -726,7 +932,7 @@ export class LeagueController {
         });
         this.memory.milestones = [
           {
-            id: `ms_${Date.now()}_champ`,
+            id: `ms_${archive.id}_champ`,
             timestamp: Date.now(),
             season: this.leagueState.season,
             week: WEEKS_PER_SEASON,
@@ -744,7 +950,12 @@ export class LeagueController {
     }
 
     this.leagueState.lastSavedAt = Date.now();
-    return { fantasyEarned, seasonChamp };
+    return {
+      committed: true,
+      fantasyEarned,
+      seasonChamp,
+      commentaryStandings,
+    };
   }
 
   // --- User Controls ---
@@ -820,6 +1031,7 @@ export class LeagueController {
   }
 
   public async resetLeague(): Promise<void> {
+    if (this.fastForwardInProgress) return;
     this.speechManager.clearQueue();
     await leagueDB.resetAll();
     this.athletes = createInitialAthletes();
@@ -827,6 +1039,12 @@ export class LeagueController {
     this.memory = createInitialCommentatorMemory();
     this.fantasy = createInitialFantasyState(this.athletes);
     this.matches = [];
+    this.finalizedMatchIds.clear();
+    this.currentMatchFinalized = false;
+    this.simAccumulator = 0;
+    this.lastWinner = null;
+    this.lastMatchWasDraw = false;
+    this.lastArchive = null;
     this.commentaryFeed = [];
     this.socialPosts = [];
     this.catchupReport = null;
