@@ -1,0 +1,307 @@
+export type FactionId = 'rock' | 'paper' | 'scissors';
+
+export type CoachTacticId =
+  | 'blitz_rush'
+  | 'phalanx_shield'
+  | 'wing_flank'
+  | 'evasive_kite'
+  | 'balanced_press';
+
+export type BroadcastPhase = 'pre_match' | 'live_match' | 'post_match';
+
+export type CameraMode =
+  | 'auto'
+  | 'broadcast_wide'
+  | 'action_follow'
+  | 'overhead_tactical'
+  | 'sideline_low'
+  | 'analyst_booth';
+
+export type CommentatorId = 'vance' | 'mara' | 'brix';
+
+export type AthleteAIState =
+  | 'HUNT'
+  | 'EVADE'
+  | 'FLANK'
+  | 'REGROUP'
+  | 'CLUTCH_DUEL';
+
+export interface AthleteAttributes {
+  speed: number;      // 60-99: top movement velocity
+  agility: number;    // 60-99: turning & juke responsiveness
+  aggression: number; // 60-99: willingness to chase prey through risk
+  tactics: number;    // 60-99: flanking & positioning quality
+  stamina: number;    // 60-99: sprint duration & recovery
+  clutch: number;     // 60-99: performance boost when outnumbered or in overtime
+}
+
+export interface AthleteCareerStats {
+  matchesPlayed: number;
+  matchesWon: number;
+  eliminations: number;
+  eliminatedCount: number;
+  survivalSeconds: number;
+  mvps: number;
+  bestMatchElims: number;
+  clutchElims: number;
+  currentKillStreak: number;
+  fantasyPointsTotal: number;
+}
+
+export interface AthleteProfile {
+  id: string;
+  name: string;
+  nickname: string;
+  number: number;
+  faction: FactionId;
+  archetype: 'Sprinter' | 'Enforcer' | 'Tactician' | 'Sweeper' | 'Anchor';
+  salary: number; // Fantasy draft cost (10-28)
+  attributes: AthleteAttributes;
+  career: AthleteCareerStats;
+}
+
+export interface LiveAthleteState {
+  id: string;
+  faction: FactionId;
+  number: number;
+  name: string;
+  x: number;
+  z: number;
+  vx: number;
+  vz: number;
+  facing: number;
+  alive: boolean;
+  eliminatedAt: number | null;
+  eliminatedBy: string | null;
+  stamina: number; // 0-100
+  sprinting: boolean;
+  aiState: AthleteAIState;
+  targetId: string | null;
+  matchElims: number;
+  clutchElims: number;
+  attackAnim: number; // 0-1 decay timer
+  hitFlash: number;   // 0-1 decay timer
+  stridePhase: number;
+}
+
+export interface CoachState {
+  faction: FactionId;
+  name: string;
+  title: string;
+  currentTactic: CoachTacticId;
+  tacticLabel: string;
+  rationale: string;
+  adaptationCount: number;
+  recentResults: Array<{
+    matchId: string;
+    won: boolean;
+    eliminations: number;
+    survivors: number;
+    duration: number;
+  }>;
+}
+
+export interface FactionStanding {
+  faction: FactionId;
+  teamName: string;
+  shortCode: string;
+  matches: number;
+  wins: number;
+  secondPlaces: number;
+  thirdPlaces: number;
+  points: number; // 3 for win, 1 for 2nd, 0 for 3rd
+  eliminations: number;
+  losses: number;
+  survivorsTotal: number;
+  winStreak: number;
+  bestStreak: number;
+}
+
+export interface EliminationEvent {
+  id: string;
+  time: number;
+  killerId: string;
+  killerName: string;
+  killerFaction: FactionId;
+  victimId: string;
+  victimName: string;
+  victimFaction: FactionId;
+  x: number;
+  z: number;
+  wasClutch: boolean;
+  killerMatchElims: number;
+  remainingCounts: Record<FactionId, number>;
+}
+
+export interface MatchArchiveRecord {
+  id: string;
+  season: number;
+  week: number;
+  matchInWeek: number;
+  timestamp: number;
+  simulatedOffline: boolean;
+  winner: FactionId;
+  runnerUp: FactionId;
+  thirdPlace: FactionId;
+  durationSeconds: number;
+  overtimeTriggered: boolean;
+  finalCounts: Record<FactionId, number>;
+  eliminationsByFaction: Record<FactionId, number>;
+  tacticsUsed: Record<FactionId, CoachTacticId>;
+  mvp: {
+    athleteId: string;
+    name: string;
+    faction: FactionId;
+    eliminations: number;
+    survived: boolean;
+    fantasyPoints: number;
+  };
+  turningPoint: string;
+  headline: string;
+  postMatchSummary: string[];
+  topPerformers: Array<{
+    athleteId: string;
+    name: string;
+    faction: FactionId;
+    eliminations: number;
+    survived: boolean;
+    fantasyPoints: number;
+  }>;
+}
+
+export interface ScheduledMatch {
+  season: number;
+  week: number;
+  matchInWeek: number;
+  label: string;
+  stakes: string;
+}
+
+export interface RivalryRecord {
+  key: string; // e.g. "athleteA__athleteB"
+  athleteAId: string;
+  athleteAName: string;
+  athleteAFaction: FactionId;
+  athleteBId: string;
+  athleteBName: string;
+  athleteBFaction: FactionId;
+  aOverB: number;
+  bOverA: number;
+  lastMatchId: string;
+}
+
+export interface HistoricalMilestone {
+  id: string;
+  timestamp: number;
+  season: number;
+  week: number;
+  category: 'streak' | 'upset' | 'mvp' | 'season_champ' | 'rivalry';
+  summary: string;
+}
+
+export interface CommentatorMemory {
+  totalMatchesCalled: number;
+  factionAllTimeWins: Record<FactionId, number>;
+  seasonChampions: Array<{ season: number; winner: FactionId; points: number }>;
+  longestWinStreak: { faction: FactionId; streak: number; season: number } | null;
+  highestSingleMatchElims: {
+    athleteId: string;
+    name: string;
+    faction: FactionId;
+    eliminations: number;
+    season: number;
+  } | null;
+  rivalries: Record<string, RivalryRecord>;
+  milestones: HistoricalMilestone[];
+  recentTopicsUsed: string[];
+}
+
+export interface CommentaryLine {
+  id: string;
+  speaker: CommentatorId;
+  speakerName: string;
+  speakerRole: string;
+  text: string;
+  priority: 'low' | 'normal' | 'high' | 'urgent';
+  historicalTag?: string;
+  timestamp: number;
+}
+
+export interface SocialPost {
+  id: string;
+  handle: string;
+  displayName: string;
+  factionAffinity: FactionId | 'neutral';
+  text: string;
+  likes: number;
+  reposts: number;
+  timestamp: number;
+  tag: string;
+}
+
+export interface FantasyRosterState {
+  rosterIds: string[]; // up to 6 athletes
+  captainId: string | null;
+  salaryCap: number;
+  seasonPoints: number;
+  allTimePoints: number;
+  lastMatchPoints: number;
+  lastMatchBreakdown: Array<{
+    athleteId: string;
+    name: string;
+    faction: FactionId;
+    points: number;
+    isCaptain: boolean;
+    reason: string;
+  }>;
+  history: Array<{
+    matchId: string;
+    season: number;
+    week: number;
+    points: number;
+  }>;
+}
+
+export interface LeaguePersistentState {
+  season: number;
+  week: number; // 1 to 6 per season (3 matches per week = 18 matches per season)
+  matchInWeek: number; // 1 to 3
+  totalMatchesCompleted: number;
+  standings: Record<FactionId, FactionStanding>;
+  coaches: Record<FactionId, CoachState>;
+  lastSavedAt: number;
+}
+
+export interface OfflineCatchupReport {
+  elapsedMinutes: number;
+  matchesSimulated: number;
+  records: MatchArchiveRecord[];
+  fantasyPointsEarned: number;
+  seasonTransitions: Array<{ season: number; champion: FactionId }>;
+}
+
+export interface LiveMatchSnapshot {
+  matchId: string;
+  season: number;
+  week: number;
+  matchInWeek: number;
+  phase: BroadcastPhase;
+  phaseCountdown: number; // seconds left in pre_match or post_match
+  matchClock: number;     // seconds elapsed in live_match
+  overtimeRadius: number; // 0 if normal, shrinks when > 45s
+  overtimeActive: boolean;
+  crowdHype: number;      // 0-100
+  counts: Record<FactionId, number>;
+  eliminations: Record<FactionId, number>;
+  athletes: LiveAthleteState[];
+  recentEliminations: EliminationEvent[];
+  lastWinner: FactionId | null;
+  lastArchive: MatchArchiveRecord | null;
+  activeSpeaker: CommentatorId | null;
+  activeLine: CommentaryLine | null;
+  commentaryFeed: CommentaryLine[];
+  postMatchPanelLines: CommentaryLine[];
+  postMatchLineIndex: number;
+  socialPosts: SocialPost[];
+  nextScheduled: ScheduledMatch[];
+}

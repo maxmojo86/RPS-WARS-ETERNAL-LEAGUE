@@ -1,0 +1,8 @@
+{
+  "name": "RPS Wars: The Eternal League",
+  "description": "A self-contained 3D autonomous sports broadcast simulation where Rock, Paper, and Scissors factions battle across infinite seasons with adaptive AI coaches, live animated commentators, fantasy rosters, and persistent IndexedDB league history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
