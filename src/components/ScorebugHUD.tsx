@@ -36,6 +36,11 @@ export const ScorebugHUD: React.FC<ScorebugHUDProps> = ({
         {/* Top broadcast header bar */}
         <div className="flex items-center justify-between gap-4 px-3.5 py-1.5 bg-[#121b2e] border-b border-slate-700/70">
           <div className="flex items-center gap-2 text-xs text-slate-200 whitespace-nowrap">
+            <img
+              src="/assets/tesseract-emblem.png"
+              alt="The Tesseract Emblem"
+              className="w-4 h-4 object-contain shrink-0"
+            />
             <span className="font-display font-extrabold tracking-wider text-sm text-white">
               RPS WARS
             </span>
@@ -131,6 +136,25 @@ export const ScorebugHUD: React.FC<ScorebugHUDProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Pre-Match Broadcast Venue Graphic */}
+      {snapshot.phase === 'pre_match' && (
+        <div className="bg-[#0b111e]/90 border border-sky-500/45 rounded-lg px-3 py-2 flex items-center gap-3 shadow-lg">
+          <img
+            src="/assets/tesseract-emblem.png"
+            alt="The Tesseract Official Emblem"
+            className="w-9 h-9 object-contain shrink-0"
+          />
+          <div className="min-w-0 leading-tight">
+            <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-sky-400">
+              PRE-MATCH BROADCAST
+            </div>
+            <div className="font-display text-sm font-black text-white tracking-wide truncate">
+              THE TESSERACT · OFFICIAL VENUE
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Live Elimination Ticker (latest 2 events, crisp unboxed text) */}
       {snapshot.phase === 'live_match' && snapshot.recentEliminations.length > 0 && (

@@ -13,12 +13,14 @@ import {
   createDeskLogoTexture,
   createTurfTexture,
   DynamicRibbonBoard,
+  loadTesseractEmblemTexture,
   TURF_UV_HALF_EXTENT,
 } from './stadiumTextures';
 import { HypercubeJumbotron } from './hypercubeJumbotron';
 import { StadiumLightingDirector } from './stadiumLightingDirector';
 import {
   buildTesseractArchitecture,
+  TESSERACT_DIMENSIONS,
   TesseractArchitectureResources,
 } from './tesseractArchitecture';
 
@@ -210,7 +212,8 @@ export function buildChampionshipStadium(
   disposables.push(apronGeo, apronMat);
 
   // 2. Regular Hexagonal Championship Turf Pitch (y = 0)
-  const turfTex = createTurfTexture(maxAnisotropy);
+  const turfHandle = createTurfTexture(maxAnisotropy);
+  const turfTex = turfHandle.texture;
   const turfGeo = createHexPitchGeometry(HEX_CIRCUMRADIUS);
   const turfMat = new THREE.MeshStandardMaterial({
     map: turfTex,
@@ -683,6 +686,45 @@ export function buildChampionshipStadium(
     jumbotron,
   );
 
+  // 8b. Official Tesseract PNG Emblem loaded once via Three.js TextureLoader
+  // Applied to: (1) Hexagonal pitch center, (2) 4-sided Stadium exterior signage, (3) Jumbotron screens.
+  let stadiumDisposed = false;
+  const emblemTex = loadTesseractEmblemTexture(maxAnisotropy, (_tex, img) => {
+    if (stadiumDisposed) return;
+    turfHandle.applyCenterEmblem(img);
+    jumbotron.setEmblemImage(img);
+  });
+  if (emblemTex) {
+    const exteriorSignGeo = new THREE.PlaneGeometry(22, 22); // Exact 1:1 PNG aspect ratio
+    const exteriorSignMat = new THREE.MeshStandardMaterial({
+      map: emblemTex,
+      emissive: 0xffffff,
+      emissiveMap: emblemTex,
+      emissiveIntensity: 0.42,
+      roughness: 0.25,
+      metalness: 0.08,
+      transparent: true,
+      alphaTest: 0.02,
+      depthWrite: false,
+      side: THREE.FrontSide, // Outward-facing only so interior live cameras are never obstructed
+    });
+    const signOffset = TESSERACT_DIMENSIONS.outerHalfXZ + 1.35;
+    const signY = (TESSERACT_DIMENSIONS.outerMinY + TESSERACT_DIMENSIONS.outerMaxY) * 0.5;
+    const exteriorSignFaces: Array<{ x: number; z: number; rotY: number }> = [
+      { x: 0, z: signOffset, rotY: 0 }, // South exterior facade (+Z)
+      { x: 0, z: -signOffset, rotY: Math.PI }, // North exterior facade (-Z)
+      { x: signOffset, z: 0, rotY: Math.PI / 2 }, // East exterior facade (+X)
+      { x: -signOffset, z: 0, rotY: -Math.PI / 2 }, // West exterior facade (-X)
+    ];
+    for (const face of exteriorSignFaces) {
+      const signMesh = new THREE.Mesh(exteriorSignGeo, exteriorSignMat);
+      signMesh.position.set(face.x, signY, face.z);
+      signMesh.rotation.y = face.rotY;
+      group.add(signMesh);
+    }
+    disposables.push(emblemTex, exteriorSignGeo, exteriorSignMat);
+  }
+
   // 9. Instanced Animated Stadium Crowd (equal capacity across all 6 stands / 3 factions)
   const crowdGeo = new THREE.CapsuleGeometry(0.28, 0.42, 3, 6);
   const crowdMat = new THREE.MeshStandardMaterial({
@@ -906,6 +948,7 @@ export function buildChampionshipStadium(
     grandstandFocusPoints,
     tunnelFocusPoints,
     dispose: () => {
+      stadiumDisposed = true;
       ribbonBoard.dispose();
       tesseract.dispose();
       jumbotron.dispose();

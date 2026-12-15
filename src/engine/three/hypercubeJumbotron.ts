@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { BroadcastQualityId, FactionId, LiveMatchSnapshot } from '../../types/league';
 import { CURRENT_VENUE_NAME } from '../simulation/arenaGeometry';
 import { FACTION_LIST, FACTIONS } from '../simulation/leagueData';
+import { drawImagePreserveAspect } from './stadiumTextures';
 import { TESSERACT_VERTICES } from './tesseractArchitecture';
 
 export interface Vec4Def {
@@ -172,6 +173,8 @@ export class HypercubeJumbotron {
   private angleXZ = 0.35;
 
   private lastDrawKey = '';
+  private lastSnapshot: LiveMatchSnapshot | null = null;
+  private emblemImage: HTMLImageElement | null = null;
   private drawCooldown = 0;
   private quality: BroadcastQualityId = 'high';
   private reducedMotion = false;
@@ -341,6 +344,20 @@ export class HypercubeJumbotron {
   }
 
   /**
+   * Supplies the loaded official Tesseract PNG emblem (loaded via Three.js TextureLoader)
+   * and immediately refreshes all 4 Jumbotron displays while preserving aspect ratio & alpha.
+   */
+  public setEmblemImage(img: HTMLImageElement): void {
+    this.emblemImage = img;
+    this.lastDrawKey = '';
+    if (this.lastSnapshot) {
+      this.drawScoreboard(this.lastSnapshot);
+    } else {
+      this.drawStandbyScreen();
+    }
+  }
+
+  /**
    * Hides the Jumbotron seamlessly during overhead tactical camera shots
    * so the full hexagonal playing field is completely unobstructed.
    */
@@ -402,6 +419,7 @@ export class HypercubeJumbotron {
 
     if (key !== this.lastDrawKey) {
       this.lastDrawKey = key;
+      this.lastSnapshot = snapshot;
       this.drawCooldown = minInterval;
       this.drawScoreboard(snapshot);
     }
@@ -445,13 +463,24 @@ export class HypercubeJumbotron {
     ctx.strokeStyle = '#38bdf8';
     ctx.lineWidth = 8;
     ctx.strokeRect(12, 12, W - 24, H - 24);
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = '900 72px Inter, system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(CURRENT_VENUE_NAME.toUpperCase(), W / 2, H / 2 - 14);
-    ctx.fillStyle = '#38bdf8';
-    ctx.font = '700 32px Inter, system-ui, sans-serif';
-    ctx.fillText('RPS WARS · THE ETERNAL LEAGUE', W / 2, H / 2 + 44);
+    if (this.emblemImage) {
+      drawImagePreserveAspect(ctx, this.emblemImage, W / 2, H / 2 - 96, 176, 176);
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '900 68px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(CURRENT_VENUE_NAME.toUpperCase(), W / 2, H / 2 + 64);
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = '700 30px Inter, system-ui, sans-serif';
+      ctx.fillText('RPS WARS · THE ETERNAL LEAGUE', W / 2, H / 2 + 118);
+    } else {
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = '900 72px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(CURRENT_VENUE_NAME.toUpperCase(), W / 2, H / 2 - 14);
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = '700 32px Inter, system-ui, sans-serif';
+      ctx.fillText('RPS WARS · THE ETERNAL LEAGUE', W / 2, H / 2 + 44);
+    }
     this.screenTexture.needsUpdate = true;
   }
 
@@ -493,22 +522,26 @@ export class HypercubeJumbotron {
     ctx.lineWidth = 10;
     ctx.strokeRect(10, 10, W - 20, H - 20);
 
-    // Top Header Bar
+    // Top Header Bar with Official Tesseract PNG Emblem
     ctx.fillStyle = '#0f172a';
     ctx.fillRect(16, 16, W - 32, 76);
 
+    if (this.emblemImage) {
+      drawImagePreserveAspect(ctx, this.emblemImage, 60, 54, 54, 54);
+    }
+
     ctx.fillStyle = '#38bdf8';
-    ctx.font = '900 28px Inter, system-ui, sans-serif';
+    ctx.font = '900 26px Inter, system-ui, sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText(`THE TESSERACT · RPSN`, 38, 64);
+    ctx.fillText(`THE TESSERACT · RPSN`, this.emblemImage ? 98 : 38, 63);
 
     ctx.fillStyle = '#cbd5e1';
-    ctx.font = '700 26px Inter, system-ui, sans-serif';
+    ctx.font = '700 24px Inter, system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(
       `SEASON ${snap.season} · WEEK ${snap.week} · MATCH ${snap.matchInWeek}`,
-      W / 2 + 20,
-      64,
+      W / 2 + 44,
+      63,
     );
 
     // Match Clock / Phase Pill on right
@@ -606,6 +639,25 @@ export class HypercubeJumbotron {
           ? 'OFFICIAL DRAW — NO SINGLE SURVIVOR'
           : `${FACTIONS[snap.lastArchive.winner].teamName.toUpperCase()} VICTORY`;
       sub = `MVP ${snap.lastArchive.mvp.name} (${snap.lastArchive.mvp.eliminations}K) · ${snap.lastArchive.durationSeconds}s`;
+    }
+
+    if (this.emblemImage && !isKissCam && !isMikeCheck) {
+      drawImagePreserveAspect(
+        ctx,
+        this.emblemImage,
+        102,
+        bannerY + bannerH * 0.5,
+        104,
+        104,
+      );
+      drawImagePreserveAspect(
+        ctx,
+        this.emblemImage,
+        W - 102,
+        bannerY + bannerH * 0.5,
+        104,
+        104,
+      );
     }
 
     ctx.fillStyle = borderHex;

@@ -55,24 +55,11 @@ function RPSNLogoSVG({
       className="flex items-center gap-2.5 bg-[#090f1c]/95 border rounded-md px-3 py-1.5 shadow-xl"
       style={{ borderColor: `${accentHex}99` }}
     >
-      <svg
-        width="28"
-        height="28"
-        viewBox="0 0 32 32"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        aria-hidden="true"
-      >
-        <polygon
-          points="16,2 28,9 28,23 16,30 4,23 4,9"
-          fill="#0f172a"
-          stroke={accentHex}
-          strokeWidth="2"
-        />
-        <polygon points="16,6 24,11 16,16 8,11" fill="#ef4444" />
-        <polygon points="24,11 24,21 16,26 16,16" fill="#f8fafc" />
-        <polygon points="8,11 16,16 16,26 8,21" fill="#38bdf8" />
-      </svg>
+      <img
+        src="/assets/tesseract-emblem.png"
+        alt="The Tesseract Official Emblem"
+        className="w-8 h-8 object-contain shrink-0"
+      />
       <div className="leading-none">
         <div className="font-display text-base font-black tracking-[0.12em] text-white">
           {programmeTitle}
@@ -396,6 +383,11 @@ export function RPSNBroadcastOverlay({
         {/* Operator Intermission Slate */}
         {broadcastSegment === 'intermission_slate' && (
           <div className="w-full max-w-2xl bg-[#090f1c]/96 border border-sky-500/70 rounded-xl p-8 shadow-2xl text-center">
+            <img
+              src="/assets/tesseract-emblem.png"
+              alt="The Tesseract Official Emblem"
+              className="w-16 h-16 mx-auto mb-3 object-contain"
+            />
             <div className="text-xs font-extrabold tracking-[0.22em] uppercase text-sky-400">
               RPSN NETWORK INTERMISSION
             </div>
@@ -430,14 +422,21 @@ export function RPSNBroadcastOverlay({
         {broadcastSegment === 'sportscenter_desk' && (
           <div className="w-full max-w-4xl bg-[#090f1c]/94 border border-sky-500/70 rounded-xl p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
-              <div>
-                <div className="text-xs font-extrabold tracking-[0.2em] uppercase text-sky-400">
-                  RPSN SPORTSCENTER · LEAGUE HEADQUARTERS
+              <div className="flex items-center gap-3.5">
+                <img
+                  src="/assets/tesseract-emblem.png"
+                  alt="The Tesseract Official Emblem"
+                  className="w-11 h-11 object-contain shrink-0"
+                />
+                <div>
+                  <div className="text-xs font-extrabold tracking-[0.2em] uppercase text-sky-400">
+                    RPSN SPORTSCENTER · THE TESSERACT HEADQUARTERS
+                  </div>
+                  <h2 className="font-display text-2xl font-black text-white mt-0.5">
+                    SEASON {leagueState.season} BRIEFING · WEEK {leagueState.week} OF{' '}
+                    {snapshot.seasonWeeksTarget}
+                  </h2>
                 </div>
-                <h2 className="font-display text-2xl font-black text-white mt-0.5">
-                  SEASON {leagueState.season} BRIEFING · WEEK {leagueState.week} OF{' '}
-                  {snapshot.seasonWeeksTarget}
-                </h2>
               </div>
               <div className="text-xs font-mono text-amber-300 tabular-nums">
                 MATCHDAY IN {Math.ceil(segmentCountdown)}s
@@ -494,18 +493,54 @@ export function RPSNBroadcastOverlay({
           </div>
         )}
 
+        {/* Pre-Match Analysis Lower-Third Venue Title Card (keeps 3D stadium flyover unobstructed) */}
+        {broadcastSegment === 'pre_match_analysis' && (
+          <div className="self-end mb-2 w-full max-w-2xl bg-[#090f1c]/92 border border-sky-500/70 rounded-xl px-5 py-3.5 shadow-2xl flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <img
+                src="/assets/tesseract-emblem.png"
+                alt="The Tesseract Official Emblem"
+                className="w-12 h-12 object-contain shrink-0"
+              />
+              <div className="min-w-0">
+                <div className="text-[11px] font-extrabold tracking-[0.2em] uppercase text-sky-400">
+                  LIVE FROM THE TESSERACT · PRE-MATCH ANALYSIS
+                </div>
+                <div className="font-display text-xl font-black text-white truncate">
+                  SEASON {snapshot.season} · WEEK {snapshot.week} · MATCH {snapshot.matchInWeek}
+                </div>
+              </div>
+            </div>
+            <div className="text-right shrink-0">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                LINEUPS IN
+              </div>
+              <div className="font-mono text-lg font-black text-amber-300 tabular-nums leading-none mt-0.5">
+                {Math.ceil(segmentCountdown)}s
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Programme 2: RPSN MATCHDAY — Starting Formations */}
         {broadcastSegment === 'team_introductions' && (
           <div className="w-full max-w-4xl bg-[#090f1c]/94 border border-emerald-500/60 rounded-xl p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
-              <div>
-                <div className="text-xs font-bold tracking-[0.18em] uppercase text-emerald-400">
-                  RPSN MATCHDAY · Season {snapshot.season} · Week {snapshot.week} · Match{' '}
-                  {snapshot.matchInWeek}
+              <div className="flex items-center gap-3.5">
+                <img
+                  src="/assets/tesseract-emblem.png"
+                  alt="The Tesseract Official Emblem"
+                  className="w-11 h-11 object-contain shrink-0"
+                />
+                <div>
+                  <div className="text-xs font-bold tracking-[0.18em] uppercase text-emerald-400">
+                    RPSN MATCHDAY · THE TESSERACT · Season {snapshot.season} · Week{' '}
+                    {snapshot.week} · Match {snapshot.matchInWeek}
+                  </div>
+                  <h2 className="font-display text-2xl font-black text-white tracking-wide mt-0.5">
+                    OFFICIAL STARTING FORMATIONS & DOCTRINES
+                  </h2>
                 </div>
-                <h2 className="font-display text-2xl font-black text-white tracking-wide mt-0.5">
-                  OFFICIAL STARTING FORMATIONS & DOCTRINES
-                </h2>
               </div>
               <div className="text-xs font-mono text-amber-300 tabular-nums">
                 KICK-OFF IN {Math.ceil(segmentCountdown)}s
@@ -937,14 +972,21 @@ export function RPSNBroadcastOverlay({
         {broadcastSegment === 'next_fixture_preview' && (
           <div className="w-full max-w-3xl bg-[#090f1c]/94 border border-slate-700/90 rounded-xl p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
-              <div>
-                <div className="text-xs font-bold tracking-[0.18em] uppercase text-emerald-400">
-                  COMING UP NEXT ON RPSN
+              <div className="flex items-center gap-3.5">
+                <img
+                  src="/assets/tesseract-emblem.png"
+                  alt="The Tesseract Official Emblem"
+                  className="w-11 h-11 object-contain shrink-0"
+                />
+                <div>
+                  <div className="text-xs font-bold tracking-[0.18em] uppercase text-emerald-400">
+                    COMING UP NEXT AT THE TESSERACT
+                  </div>
+                  <h2 className="font-display text-2xl font-black text-white mt-0.5">
+                    SEASON {leagueState.season} · WEEK {leagueState.week} · MATCH{' '}
+                    {leagueState.matchInWeek}
+                  </h2>
                 </div>
-                <h2 className="font-display text-2xl font-black text-white mt-0.5">
-                  SEASON {leagueState.season} · WEEK {leagueState.week} · MATCH{' '}
-                  {leagueState.matchInWeek}
-                </h2>
               </div>
               <div className="text-xs font-mono text-amber-300 tabular-nums">
                 NEXT BROADCAST IN {Math.ceil(segmentCountdown)}s

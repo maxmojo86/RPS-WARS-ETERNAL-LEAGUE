@@ -13,6 +13,56 @@ import { FACTION_LIST, FACTIONS } from '../simulation/leagueData';
 /** Half-extent (meters) mapped onto [0, 1] UV range of the hexagonal turf canvas. */
 export const TURF_UV_HALF_EXTENT = HEX_CIRCUMRADIUS * 1.03;
 
+/** Official stadium emblem asset path for THE TESSERACT (transparent PNG). */
+export const TESSERACT_EMBLEM_URL = '/assets/tesseract-emblem.png';
+
+/**
+ * Loads the official transparent PNG emblem using Three.js TextureLoader.
+ * Safe in headless/Node environments where DOM Image is unavailable.
+ */
+export function loadTesseractEmblemTexture(
+  maxAnisotropy: number,
+  onLoad?: (texture: THREE.Texture, image: HTMLImageElement) => void,
+): THREE.Texture | null {
+  if (typeof window === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+  const loader = new THREE.TextureLoader();
+  const texture = loader.load(TESSERACT_EMBLEM_URL, (loadedTex) => {
+    loadedTex.colorSpace = THREE.SRGBColorSpace;
+    loadedTex.anisotropy = Math.min(maxAnisotropy, 8);
+    loadedTex.needsUpdate = true;
+    const img = loadedTex.image as HTMLImageElement | undefined;
+    if (img && onLoad) {
+      onLoad(loadedTex, img);
+    }
+  });
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = Math.min(maxAnisotropy, 8);
+  return texture;
+}
+
+/**
+ * Helper to draw an image centered inside a square/rectangular bounding box
+ * while strictly preserving its natural aspect ratio and alpha transparency.
+ */
+export function drawImagePreserveAspect(
+  ctx: CanvasRenderingContext2D,
+  img: CanvasImageSource & { naturalWidth?: number; naturalHeight?: number; width?: number; height?: number },
+  centerX: number,
+  centerY: number,
+  maxWidth: number,
+  maxHeight: number,
+): void {
+  const natW = Number(img.naturalWidth || img.width || 1);
+  const natH = Number(img.naturalHeight || img.height || 1);
+  if (natW <= 0 || natH <= 0) return;
+  const scale = Math.min(maxWidth / natW, maxHeight / natH);
+  const drawW = natW * scale;
+  const drawH = natH * scale;
+  ctx.drawImage(img, centerX - drawW * 0.5, centerY - drawH * 0.5, drawW, drawH);
+}
+
 function drawHexPath(
   ctx: CanvasRenderingContext2D,
   circumradius: number,
@@ -134,7 +184,12 @@ function drawFactionEmblem(
   ctx.restore();
 }
 
-export function createTurfTexture(maxAnisotropy: number): THREE.CanvasTexture {
+export interface TurfTextureHandle {
+  texture: THREE.CanvasTexture;
+  applyCenterEmblem: (img: HTMLImageElement) => void;
+}
+
+export function createTurfTexture(maxAnisotropy: number): TurfTextureHandle {
   const size = 2048;
   const canvas = document.createElement('canvas');
   canvas.width = size;
@@ -419,64 +474,7 @@ export function createTurfTexture(maxAnisotropy: number): THREE.CanvasTexture {
   ctx.arc(center.x, center.y, (centerCircleR - 1.05) * worldToPx, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Projected Tesseract Center Emblem (isometric nested 4D hypercube geometry)
-  ctx.save();
-  const outerEmbR = 2.75 * worldToPx;
-  const innerEmbR = 1.42 * worldToPx;
-  const drawIsoHex = (r: number) => {
-    ctx.beginPath();
-    for (let k = 0; k < 6; k++) {
-      const th = -Math.PI / 2 + (k * Math.PI) / 3;
-      const px = center.x + Math.cos(th) * r;
-      const py = center.y + Math.sin(th) * r;
-      if (k === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
-    ctx.closePath();
-    ctx.stroke();
-  };
-
-  // Outer hypercube hexagon
-  ctx.strokeStyle = 'rgba(248, 250, 252, 0.88)';
-  ctx.lineWidth = 0.18 * worldToPx;
-  drawIsoHex(outerEmbR);
-
-  // Inner hypercube hexagon
-  ctx.strokeStyle = 'rgba(125, 211, 252, 0.92)';
-  ctx.lineWidth = 0.16 * worldToPx;
-  drawIsoHex(innerEmbR);
-
-  // 6 connecting struts linking outer & inner hexagons + 3 isometric cube Y-axes
-  ctx.strokeStyle = 'rgba(248, 250, 252, 0.78)';
-  ctx.lineWidth = 0.13 * worldToPx;
-  for (let k = 0; k < 6; k++) {
-    const th = -Math.PI / 2 + (k * Math.PI) / 3;
-    ctx.beginPath();
-    ctx.moveTo(center.x + Math.cos(th) * outerEmbR, center.y + Math.sin(th) * outerEmbR);
-    ctx.lineTo(center.x + Math.cos(th) * innerEmbR, center.y + Math.sin(th) * innerEmbR);
-    ctx.stroke();
-    if (k % 2 === 0) {
-      ctx.beginPath();
-      ctx.moveTo(center.x, center.y);
-      ctx.lineTo(center.x + Math.cos(th) * innerEmbR, center.y + Math.sin(th) * innerEmbR);
-      ctx.stroke();
-    }
-  }
-
-  // Crisp venue monogram inside center circle
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(248, 250, 252, 0.86)';
-  ctx.font = `800 ${Math.round(0.62 * worldToPx)}px "Barlow Condensed", sans-serif`;
-  ctx.fillText('THE TESSERACT', center.x, center.y + 3.12 * worldToPx);
-  ctx.restore();
-
-  // Center spot
-  ctx.fillStyle = '#F8FAFC';
-  ctx.beginPath();
-  ctx.arc(center.x, center.y, 0.34 * worldToPx, 0, Math.PI * 2);
-  ctx.fill();
-
+  // Center circle remains clean so the official Tesseract PNG emblem sits crisply at pitch center
   ctx.restore(); // End interior hexagon clip
 
   // 7. Thick white hexagonal perimeter boundary line
@@ -490,7 +488,17 @@ export function createTurfTexture(maxAnisotropy: number): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = maxAnisotropy;
   tex.needsUpdate = true;
-  return tex;
+
+  const applyCenterEmblem = (img: HTMLImageElement): void => {
+    const emblemSpanPx = 6.25 * worldToPx;
+    ctx.save();
+    ctx.globalAlpha = 0.94;
+    drawImagePreserveAspect(ctx, img, center.x, center.y, emblemSpanPx, emblemSpanPx);
+    ctx.restore();
+    tex.needsUpdate = true;
+  };
+
+  return { texture: tex, applyCenterEmblem };
 }
 
 export function createContactShadowTexture(): THREE.CanvasTexture {
