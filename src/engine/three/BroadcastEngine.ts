@@ -14,8 +14,10 @@ import {
   HEX_INRADIUS,
 } from '../simulation/arenaGeometry';
 import { OVERTIME_START_SEC } from '../simulation/battleSim';
+import { broadcastHealthMonitor } from '../broadcast/healthMonitor';
 import { FACTION_LIST, FACTIONS } from '../simulation/leagueData';
 import { AthleteModelFactory, AthleteRig } from './athleteModels';
+import { TheHandReferee } from './refereeModel';
 import { buildChampionshipStadium, StadiumResources } from './stadiumBuilder';
 import { createContactShadowTexture } from './stadiumTextures';
 
@@ -62,6 +64,11 @@ export class BroadcastEngine {
   private camera: THREE.PerspectiveCamera;
   private isSoftwareGl: boolean;
   private stadium: StadiumResources;
+  private referee: TheHandReferee;
+  private tifoBannerMesh: THREE.Mesh;
+  private tifoBannerMat: THREE.MeshBasicMaterial;
+  private tifoTexture: THREE.CanvasTexture;
+  private lastTifoFaction: FactionId | null = null;
   private athleteFactory: AthleteModelFactory;
   private athleteRigs = new Map<string, AthleteRig>();
 
@@ -86,17 +93,26 @@ export class BroadcastEngine {
   private fantasyIds = new Set<string>();
   private processedElimIds = new Set<string>();
 
-  // Loop & lifecycle
+  // Loop, OBS FPS cap & WebGL fault recovery
   private running = false;
   private frameId = 0;
   private lastTime = 0;
+  private lastRenderTime = 0;
+  private targetFps = 60;
+  private contextLost = false;
   private elapsed = 0;
   private onFrameTick?: (dt: number) => void;
+  private onWebglStatusChange?: (healthy: boolean) => void;
   private resizeObserver: ResizeObserver;
 
-  constructor(container: HTMLElement, onFrameTick?: (dt: number) => void) {
+  constructor(
+    container: HTMLElement,
+    onFrameTick?: (dt: number) => void,
+    onWebglStatusChange?: (healthy: boolean) => void,
+  ) {
     this.container = container;
     this.onFrameTick = onFrameTick;
+    this.onWebglStatusChange = onWebglStatusChange;
 
     // 1. Software-WebGL probe (GPU renderer string only)
     this.isSoftwareGl = (() => {
@@ -175,6 +191,30 @@ export class BroadcastEngine {
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.stadium = buildChampionshipStadium(maxAniso, this.isSoftwareGl);
     this.scene.add(this.stadium.group);
+
+    // 6b. Mount "The Hand" 3D Neutral Referee
+    this.referee = new TheHandReferee(maxAniso);
+    this.scene.add(this.referee.root);
+
+    // 6c. Cosmetic 3D Stadium Tifo Banner (unfurls during Living Crowd tifo_display events)
+    const tifoCanvas = document.createElement('canvas');
+    tifoCanvas.width = 512;
+    tifoCanvas.height = 192;
+    this.tifoTexture = new THREE.CanvasTexture(tifoCanvas);
+    this.tifoTexture.colorSpace = THREE.SRGBColorSpace;
+    this.tifoBannerMat = new THREE.MeshBasicMaterial({
+      map: this.tifoTexture,
+      transparent: true,
+      opacity: 0,
+      side: THREE.DoubleSide,
+    });
+    this.tifoBannerMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(18, 6.4),
+      this.tifoBannerMat,
+    );
+    this.tifoBannerMesh.position.set(0, 15.5, -31.5);
+    this.tifoBannerMesh.visible = false;
+    this.scene.add(this.tifoBannerMesh);
 
     // 7. Athlete Factory
     const shadowTex = createContactShadowTexture();
@@ -265,6 +305,10 @@ export class BroadcastEngine {
       'webglcontextlost',
       this.onContextLost,
     );
+    this.renderer.domElement.addEventListener(
+      'webglcontextrestored',
+      this.onContextRestored,
+    );
 
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(container);
@@ -272,7 +316,50 @@ export class BroadcastEngine {
 
   private onContextLost = (e: Event) => {
     e.preventDefault();
+    this.contextLost = true;
+    broadcastHealthMonitor.recordWebglLost();
+    this.onWebglStatusChange?.(false);
   };
+
+  private onContextRestored = () => {
+    this.contextLost = false;
+    try {
+      this.renderer.compile(this.scene, this.camera);
+    } catch {
+      // ignore recompile issues during restore
+    }
+    broadcastHealthMonitor.recordWebglRestored();
+    this.onWebglStatusChange?.(true);
+  };
+
+  public setTargetFps(fps: number): void {
+    this.targetFps = Math.max(15, Math.min(60, fps));
+  }
+
+  private drawTifoBanner(faction: FactionId): void {
+    const canvas = this.tifoTexture.image as HTMLCanvasElement;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const meta = FACTIONS[faction];
+    ctx.fillStyle = '#090f1c';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = meta.primaryHex;
+    ctx.fillRect(0, 0, canvas.width, 18);
+    ctx.fillRect(0, canvas.height - 18, canvas.width, 18);
+    ctx.strokeStyle = meta.accentHex;
+    ctx.lineWidth = 5;
+    ctx.strokeRect(12, 24, canvas.width - 24, canvas.height - 48);
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '900 44px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(meta.teamName.toUpperCase(), canvas.width / 2, 92);
+
+    ctx.fillStyle = meta.accentHex;
+    ctx.font = '700 22px Inter, system-ui, sans-serif';
+    ctx.fillText('LIVING CROWD TIFO · RPSN ETERNAL LEAGUE', canvas.width / 2, 138);
+    this.tifoTexture.needsUpdate = true;
+  }
 
   private onPointerDown = (e: PointerEvent) => {
     this.dragging = true;
@@ -433,18 +520,36 @@ export class BroadcastEngine {
   private tick = (): void => {
     if (!this.running) return;
     const now = performance.now();
-    const dt = Math.min(0.08, Math.max(0.001, (now - this.lastTime) / 1000));
+    const rawDeltaMs = now - this.lastTime;
+    const dt = Math.min(0.08, Math.max(0.001, rawDeltaMs / 1000));
     this.lastTime = now;
     this.elapsed += dt;
 
-    // Step simulation callback
+    // Step simulation callback unconditionally so 30Hz simulation stays exact even if WebGL context is restoring
     this.onFrameTick?.(dt);
 
-    // Sync 3D world from latest snapshot
-    this.updateSceneObjects(dt);
-    this.updateCameraDirector(dt);
+    // Honor target FPS cap (e.g. 30fps for OBS 720p30 / 1080p30 capture)
+    const minFrameIntervalMs = this.targetFps < 55 ? 1000 / this.targetFps - 2 : 0;
+    const shouldRender =
+      !this.contextLost &&
+      (minFrameIntervalMs <= 0 || now - this.lastRenderTime >= minFrameIntervalMs);
 
-    this.renderer.render(this.scene, this.camera);
+    if (shouldRender) {
+      const renderDeltaMs = this.lastRenderTime > 0 ? now - this.lastRenderTime : rawDeltaMs;
+      this.lastRenderTime = now;
+      broadcastHealthMonitor.recordFrameDelta(renderDeltaMs);
+
+      this.updateSceneObjects(dt);
+      this.updateCameraDirector(dt);
+
+      try {
+        this.renderer.render(this.scene, this.camera);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'WebGL render failure';
+        broadcastHealthMonitor.recordIncident('render_failure', msg, true);
+      }
+    }
+
     this.scheduleNext();
   };
 
@@ -509,6 +614,42 @@ export class BroadcastEngine {
       }
       for (let i = arrowIdx; i < this.tacticalArrows.length; i++) {
         this.tacticalArrows[i].group.visible = false;
+      }
+
+      // 1b. Update "The Hand" 3D Neutral Referee
+      this.referee.update(
+        dt,
+        snap.refereeState,
+        this.camera.position,
+        snap.matchClock,
+        snap.overtimeActive,
+      );
+
+      // 1c. Cosmetic Stadium Tifo Banner (unfurls during Living Crowd tifo_display events)
+      const isTifo = snap.activeFanEvent?.type === 'tifo_display';
+      if (isTifo && snap.activeFanEvent?.faction) {
+        if (this.lastTifoFaction !== snap.activeFanEvent.faction) {
+          this.lastTifoFaction = snap.activeFanEvent.faction;
+          this.drawTifoBanner(snap.activeFanEvent.faction);
+        }
+        this.tifoBannerMesh.visible = true;
+        this.tifoBannerMat.opacity = THREE.MathUtils.damp(
+          this.tifoBannerMat.opacity,
+          0.95,
+          5,
+          dt,
+        );
+        this.tifoBannerMesh.position.y = 15.2 + Math.sin(this.elapsed * 2.2) * 0.35;
+      } else {
+        this.tifoBannerMat.opacity = THREE.MathUtils.damp(
+          this.tifoBannerMat.opacity,
+          0,
+          6,
+          dt,
+        );
+        if (this.tifoBannerMat.opacity < 0.02) {
+          this.tifoBannerMesh.visible = false;
+        }
       }
     }
 
@@ -812,6 +953,14 @@ export class BroadcastEngine {
       'webglcontextlost',
       this.onContextLost,
     );
+    this.renderer.domElement.removeEventListener(
+      'webglcontextrestored',
+      this.onContextRestored,
+    );
+    this.referee.dispose();
+    this.tifoTexture.dispose();
+    this.tifoBannerMesh.geometry.dispose();
+    this.tifoBannerMat.dispose();
     this.stadium.dispose();
     this.athleteFactory.dispose();
     this.particlesMesh.geometry.dispose();

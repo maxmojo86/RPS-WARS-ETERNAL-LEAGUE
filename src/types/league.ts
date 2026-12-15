@@ -130,6 +130,22 @@ export interface CoachPersonality {
   learningAbility: number;       // 40-99
 }
 
+export interface CounterDoctrineStat {
+  attempts: number;
+  wins: number;
+  assists: number;
+}
+
+export interface CoachSeasonSnapshot {
+  season: number;
+  matchesCompleted: number;
+  topDoctrine: StrategicDoctrineId;
+  preyPreservationBias: number;
+  aggressionBias: number;
+  patienceBias: number;
+  doctrineWinRates: Partial<Record<StrategicDoctrineId, number>>;
+}
+
 export interface CoachLearningProfile {
   doctrinePreference: Record<StrategicDoctrineId, number>;
   formationPreference: Record<CoachTacticId, number>;
@@ -147,6 +163,8 @@ export interface CoachLearningProfile {
   successfulEscapes: number;
   failedFormationChanges: number;
   vsOpponentDoctrineBias: Record<string, number>;
+  counterDoctrineStats?: Record<string, CounterDoctrineStat>;
+  seasonSnapshots?: CoachSeasonSnapshot[];
 }
 
 export interface CoachState {
@@ -196,6 +214,9 @@ export interface FactionStrategicSnapshot {
   objective: string;
   lastInstruction: string;
   lastDoctrineSwitchTime: number;
+  counterTargetFaction?: FactionId | null;
+  counterTargetDoctrine?: StrategicDoctrineId | null;
+  counterReason?: string | null;
   roleCounts: Partial<Record<AthleteTacticalRole, number>>;
   arrows: TacticalArrowData[];
 }
@@ -494,6 +515,130 @@ export interface OfflineCatchupReport {
   seasonTransitions: Array<{ season: number; champion: FactionId }>;
 }
 
+export type RefereeSignalType =
+  | 'kickoff'
+  | 'play_on'
+  | 'passivity_warning'
+  | 'engagement_order'
+  | 'overtime'
+  | 'var_review'
+  | 'final_whistle';
+
+export interface RefereeDisplayState {
+  signal: RefereeSignalType;
+  label: string;
+  detail: string;
+  faction: FactionId | null;
+  updatedAt: number;
+  observationOnly: true;
+  varTriggered: boolean;
+  varSummary: string | null;
+}
+
+export type BroadcastSegment =
+  | 'pre_match_analysis'
+  | 'team_introductions'
+  | 'live_match'
+  | 'referee_review'
+  | 'match_highlights'
+  | 'post_match_discussion'
+  | 'league_standings'
+  | 'historical_statistics'
+  | 'next_fixture_preview';
+
+export interface BroadcastHighlight {
+  id: string;
+  timeSec: number;
+  category:
+    | 'mvp'
+    | 'wipeout'
+    | 'indirect_assist'
+    | 'overtime'
+    | 'overtime_clutch'
+    | 'var'
+    | 'first_blood'
+    | 'turning_point';
+  faction: FactionId | null;
+  title: string;
+  detail: string;
+}
+
+export interface BroadcastConfig {
+  broadcastMode: boolean;
+  targetFps: number;
+  creatorSupportLabel: string;
+  creatorSupportUrl: string;
+  diagnosticsEnabled: boolean;
+}
+
+export type FanEventType =
+  | 'fan_reaction_closeup'
+  | 'live_fan_interview'
+  | 'kiss_cam'
+  | 'coordinated_chant'
+  | 'tifo_display'
+  | 'crowd_protest';
+
+export interface LivingCrowdConfig {
+  enabled: boolean;
+  minIntervalSec: number;
+  /** Permanently disabled in Broadcast Foundation: zero competitive impact. */
+  psychologicalEffectsEnabled: false;
+  /** Permanently disabled in Broadcast Foundation: zero crowd penalties. */
+  crowdPenaltiesEnabled: false;
+}
+
+export interface FanEvent {
+  id: string;
+  type: FanEventType;
+  faction: FactionId | null;
+  title: string;
+  subtitle: string;
+  badgeText: string;
+  startedAt: number;
+  durationSec: number;
+  cosmeticOnly: true;
+}
+
+export type RecoveryIncidentCategory =
+  | 'webgl_context_lost'
+  | 'render_failure'
+  | 'commentary_failure'
+  | 'simulation_stall'
+  | 'persistence_failure'
+  | 'browser_reload_recovery'
+  | 'duplicate_commit_prevented';
+
+export interface RecoveryIncident {
+  id: string;
+  timestamp: number;
+  category: RecoveryIncidentCategory;
+  severity?: 'info' | 'warning' | 'critical';
+  message: string;
+  recovered: boolean;
+}
+
+export interface SystemDiagnosticsSnapshot {
+  startedAt: number;
+  uptimeSeconds: number;
+  completedMatches: number;
+  fps: number;
+  targetFps: number;
+  webglContextHealthy: boolean;
+  webglContextLosses: number;
+  simulationHealthy: boolean;
+  lastSimStepAt: number;
+  commentaryHealthy: boolean;
+  commentaryRecoveries: number;
+  persistenceHealthy: boolean;
+  lastSuccessfulSaveAt: number | null;
+  persistenceBackend: 'indexeddb' | 'localstorage_backup' | 'memory';
+  duplicateCommitsPrevented: number;
+  memoryUsedMB: number | null;
+  memoryLimitMB: number | null;
+  incidents: RecoveryIncident[];
+}
+
 export interface LiveMatchSnapshot {
   matchId: string;
   seed: number;
@@ -502,6 +647,8 @@ export interface LiveMatchSnapshot {
   week: number;
   matchInWeek: number;
   phase: BroadcastPhase;
+  broadcastSegment: BroadcastSegment;
+  segmentCountdown: number;
   phaseCountdown: number; // seconds left in pre_match or post_match
   matchClock: number;     // seconds elapsed in live_match
   overtimeRadius: number; // Active hexagonal overtime circumradius (contracts when > 36s)
@@ -509,10 +656,15 @@ export interface LiveMatchSnapshot {
   crowdHype: number;      // 0-100
   counts: Record<FactionId, number>;
   eliminations: Record<FactionId, number>;
+  indirectAssists: Record<FactionId, number>;
   athletes: LiveAthleteState[];
   recentEliminations: EliminationEvent[];
   strategicStates: Record<FactionId, FactionStrategicSnapshot>;
   recentStrategicEvents: StrategicEvent[];
+  recentRefereeEvents: RefereeEvent[];
+  refereeState: RefereeDisplayState;
+  activeFanEvent: FanEvent | null;
+  matchHighlights: BroadcastHighlight[];
   lastWinner: FactionId | null;
   lastMatchWasDraw: boolean;
   lastArchive: MatchArchiveRecord | null;

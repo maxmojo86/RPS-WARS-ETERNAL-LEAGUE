@@ -22,15 +22,37 @@ export interface PersistedLeagueBundle {
   fantasyState: FantasyRosterState;
 }
 
+const EMERGENCY_BACKUP_KEY = 'rps_wars_eternal_emergency_backup_v1';
+
+export interface PersistenceStatus {
+  lastSuccessfulSaveAt: number | null;
+  backend: 'indexeddb' | 'localstorage_backup' | 'memory';
+  lastError: string | null;
+  saveAttempts: number;
+  saveFailures: number;
+}
+
 class EternalLeagueDB {
   private dbPromise: Promise<IDBDatabase | null> | null = null;
   private memoryFallback = new Map<string, unknown>();
   private resetGeneration = 0;
+  private status: PersistenceStatus = {
+    lastSuccessfulSaveAt: null,
+    backend: 'indexeddb',
+    lastError: null,
+    saveAttempts: 0,
+    saveFailures: 0,
+  };
+
+  public getStatus(): PersistenceStatus {
+    return { ...this.status };
+  }
 
   private open(): Promise<IDBDatabase | null> {
     if (this.dbPromise) return this.dbPromise;
     this.dbPromise = new Promise((resolve) => {
       if (typeof window === 'undefined' || !window.indexedDB) {
+        this.status.backend = 'memory';
         resolve(null);
         return;
       }
@@ -51,13 +73,65 @@ class EternalLeagueDB {
             matchStore.createIndex('timestamp', 'timestamp', { unique: false });
           }
         };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
-      } catch {
+        req.onsuccess = () => {
+          this.status.backend = 'indexeddb';
+          resolve(req.result);
+        };
+        req.onerror = () => {
+          this.status.lastError = 'IndexedDB open error';
+          this.status.backend = 'localstorage_backup';
+          resolve(null);
+        };
+      } catch (err) {
+        this.status.lastError = err instanceof Error ? err.message : 'IndexedDB open exception';
+        this.status.backend = 'localstorage_backup';
         resolve(null);
       }
     });
     return this.dbPromise;
+  }
+
+  private writeEmergencyBackup(
+    leagueState: LeaguePersistentState,
+    athletes: AthleteProfile[],
+    commentatorMemory: CommentatorMemory,
+    fantasyState: FantasyRosterState,
+    recentMatches: MatchArchiveRecord[],
+  ): boolean {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    try {
+      const compact: PersistedLeagueBundle = {
+        leagueState,
+        athletes,
+        commentatorMemory,
+        fantasyState,
+        matches: recentMatches.slice(0, 24),
+      };
+      window.localStorage.setItem(EMERGENCY_BACKUP_KEY, JSON.stringify(compact));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private readEmergencyBackup(): PersistedLeagueBundle | null {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    try {
+      const raw = window.localStorage.getItem(EMERGENCY_BACKUP_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as PersistedLeagueBundle;
+      if (
+        !parsed ||
+        !parsed.leagueState ||
+        !Array.isArray(parsed.athletes) ||
+        parsed.athletes.length !== 33
+      ) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
   }
 
   private async getKV<T>(key: string): Promise<T | null> {
@@ -98,55 +172,8 @@ class EternalLeagueDB {
     });
   }
 
-  public async loadAll(): Promise<PersistedLeagueBundle | null> {
-    const leagueState = await this.getKV<LeaguePersistentState>('leagueState');
-    const commentatorMemory = await this.getKV<CommentatorMemory>('commentatorMemory');
-    const fantasyState = await this.getKV<FantasyRosterState>('fantasyState');
-
-    if (!leagueState || !commentatorMemory || !fantasyState) {
-      return null;
-    }
-
-    const db = await this.open();
-    let athletes: AthleteProfile[] = [];
-    let matches: MatchArchiveRecord[] = [];
-
-    if (!db) {
-      athletes = (this.memoryFallback.get('athletes') as AthleteProfile[]) ?? [];
-      matches = (this.memoryFallback.get('matches') as MatchArchiveRecord[]) ?? [];
-    } else {
-      athletes = await new Promise((resolve) => {
-        try {
-          const tx = db.transaction(STORE_ATHLETES, 'readonly');
-          const req = tx.objectStore(STORE_ATHLETES).getAll();
-          req.onsuccess = () => resolve((req.result as AthleteProfile[]) ?? []);
-          req.onerror = () => resolve([]);
-        } catch {
-          resolve([]);
-        }
-      });
-
-      matches = await new Promise((resolve) => {
-        try {
-          const tx = db.transaction(STORE_MATCHES, 'readonly');
-          const req = tx.objectStore(STORE_MATCHES).getAll();
-          req.onsuccess = () => {
-            const list = (req.result as MatchArchiveRecord[]) ?? [];
-            list.sort((a, b) => b.timestamp - a.timestamp);
-            resolve(list.slice(0, 120));
-          };
-          req.onerror = () => resolve([]);
-        } catch {
-          resolve([]);
-        }
-      });
-    }
-
-    if (athletes.length !== 33) {
-      return null;
-    }
-
-    // Backward-compatible normalization for existing saved universes
+  private normalizeBundle(bundle: PersistedLeagueBundle): PersistedLeagueBundle {
+    const { leagueState, athletes, commentatorMemory, fantasyState } = bundle;
     for (const faction of ['rock', 'paper', 'scissors'] as const) {
       const standing = leagueState.standings?.[faction];
       if (standing && typeof standing.draws !== 'number') {
@@ -163,25 +190,107 @@ class EternalLeagueDB {
       commentatorMemory.allTimeDraws = 0;
     }
 
-    const normalizedMatches: MatchArchiveRecord[] = matches.map((m) => {
+    const seenIds = new Set<string>();
+    const normalizedMatches: MatchArchiveRecord[] = [];
+    for (const m of bundle.matches ?? []) {
+      if (!m || !m.id || seenIds.has(m.id)) continue;
+      seenIds.add(m.id);
       const isDraw = Boolean(m.isDraw || m.winner === null);
-      return {
+      normalizedMatches.push({
         ...m,
         seed: typeof m.seed === 'number' ? m.seed : 0,
         arenaVersion: m.arenaVersion ?? 'classic_rectangular_v1',
         isDraw,
         drawReason: m.drawReason ?? (isDraw ? 'arena_wipeout' : null),
         tiedFactions: Array.isArray(m.tiedFactions) ? m.tiedFactions : [],
-      };
-    });
+      });
+    }
+    normalizedMatches.sort((a, b) => b.timestamp - a.timestamp);
 
     return {
       leagueState,
       athletes,
-      matches: normalizedMatches,
+      matches: normalizedMatches.slice(0, 120),
       commentatorMemory,
       fantasyState,
     };
+  }
+
+  public async loadAll(): Promise<PersistedLeagueBundle | null> {
+    const leagueState = await this.getKV<LeaguePersistentState>('leagueState');
+    const commentatorMemory = await this.getKV<CommentatorMemory>('commentatorMemory');
+    const fantasyState = await this.getKV<FantasyRosterState>('fantasyState');
+
+    const db = await this.open();
+    let athletes: AthleteProfile[] = [];
+    let matches: MatchArchiveRecord[] = [];
+
+    if (leagueState && commentatorMemory && fantasyState) {
+      if (!db) {
+        athletes = (this.memoryFallback.get('athletes') as AthleteProfile[]) ?? [];
+        matches = (this.memoryFallback.get('matches') as MatchArchiveRecord[]) ?? [];
+      } else {
+        athletes = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(STORE_ATHLETES, 'readonly');
+            const req = tx.objectStore(STORE_ATHLETES).getAll();
+            req.onsuccess = () => resolve((req.result as AthleteProfile[]) ?? []);
+            req.onerror = () => resolve([]);
+          } catch {
+            resolve([]);
+          }
+        });
+
+        matches = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(STORE_MATCHES, 'readonly');
+            const req = tx.objectStore(STORE_MATCHES).getAll();
+            req.onsuccess = () => {
+              const list = (req.result as MatchArchiveRecord[]) ?? [];
+              list.sort((a, b) => b.timestamp - a.timestamp);
+              resolve(list.slice(0, 120));
+            };
+            req.onerror = () => resolve([]);
+          } catch {
+            resolve([]);
+          }
+        });
+      }
+    }
+
+    const idbBundle =
+      leagueState && commentatorMemory && fantasyState && athletes.length === 33
+        ? this.normalizeBundle({
+            leagueState,
+            athletes,
+            matches,
+            commentatorMemory,
+            fantasyState,
+          })
+        : null;
+
+    const backupBundle = this.readEmergencyBackup();
+    const normalizedBackup = backupBundle ? this.normalizeBundle(backupBundle) : null;
+
+    // Choose whichever persisted copy has progressed further (prevents losing recent matches after IDB failure)
+    if (idbBundle && normalizedBackup) {
+      if (
+        normalizedBackup.leagueState.totalMatchesCompleted >
+        idbBundle.leagueState.totalMatchesCompleted
+      ) {
+        this.status.backend = 'localstorage_backup';
+        return normalizedBackup;
+      }
+      return idbBundle;
+    }
+
+    if (idbBundle) return idbBundle;
+    if (normalizedBackup) {
+      this.status.backend = 'localstorage_backup';
+      return normalizedBackup;
+    }
+
+    return null;
   }
 
   public async saveBundle(
@@ -190,62 +299,105 @@ class EternalLeagueDB {
     commentatorMemory: CommentatorMemory,
     fantasyState: FantasyRosterState,
     newMatches: MatchArchiveRecord[] = [],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const gen = this.resetGeneration;
+    this.status.saveAttempts += 1;
+    const now = Date.now();
     const stampedLeague: LeaguePersistentState = {
       ...leagueState,
-      lastSavedAt: Date.now(),
+      lastSavedAt: now,
     };
 
-    const db = await this.open();
-    if (gen !== this.resetGeneration) return;
-    if (!db) {
-      this.memoryFallback.set('leagueState', stampedLeague);
-      this.memoryFallback.set('commentatorMemory', commentatorMemory);
-      this.memoryFallback.set('fantasyState', fantasyState);
-      this.memoryFallback.set('athletes', athletes);
-      const existing = (this.memoryFallback.get('matches') as MatchArchiveRecord[]) ?? [];
-      const seen = new Set<string>();
-      const deduped: MatchArchiveRecord[] = [];
-      for (const m of [...newMatches, ...existing]) {
-        if (!seen.has(m.id)) {
-          seen.add(m.id);
-          deduped.push(m);
-        }
+    const existingMem = (this.memoryFallback.get('matches') as MatchArchiveRecord[]) ?? [];
+    const seen = new Set<string>();
+    const dedupedMatches: MatchArchiveRecord[] = [];
+    for (const m of [...newMatches, ...existingMem]) {
+      if (m && m.id && !seen.has(m.id)) {
+        seen.add(m.id);
+        dedupedMatches.push(m);
       }
-      this.memoryFallback.set('matches', deduped.slice(0, 120));
-      return;
+    }
+    const trimmedMatches = dedupedMatches.slice(0, 120);
+
+    // Always keep memory mirror warm
+    this.memoryFallback.set('leagueState', stampedLeague);
+    this.memoryFallback.set('commentatorMemory', commentatorMemory);
+    this.memoryFallback.set('fantasyState', fantasyState);
+    this.memoryFallback.set('athletes', athletes);
+    this.memoryFallback.set('matches', trimmedMatches);
+
+    const db = await this.open();
+    if (gen !== this.resetGeneration) return false;
+
+    let idbOk = false;
+    if (db) {
+      const attemptWrite = (): Promise<boolean> =>
+        new Promise<boolean>((resolve) => {
+          try {
+            const tx = db.transaction(
+              [STORE_KV, STORE_ATHLETES, STORE_MATCHES],
+              'readwrite',
+            );
+            const kv = tx.objectStore(STORE_KV);
+            kv.put(stampedLeague, 'leagueState');
+            kv.put(commentatorMemory, 'commentatorMemory');
+            kv.put(fantasyState, 'fantasyState');
+
+            const athleteStore = tx.objectStore(STORE_ATHLETES);
+            for (const a of athletes) {
+              athleteStore.put(a);
+            }
+
+            if (newMatches.length > 0) {
+              const matchStore = tx.objectStore(STORE_MATCHES);
+              for (const m of newMatches) {
+                matchStore.put(m);
+              }
+            }
+
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+            tx.onabort = () => resolve(false);
+          } catch {
+            resolve(false);
+          }
+        });
+
+      idbOk = await attemptWrite();
+      if (!idbOk && gen === this.resetGeneration) {
+        // Retry once cleanly before falling back
+        idbOk = await attemptWrite();
+      }
     }
 
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(
-          [STORE_KV, STORE_ATHLETES, STORE_MATCHES],
-          'readwrite',
-        );
-        const kv = tx.objectStore(STORE_KV);
-        kv.put(stampedLeague, 'leagueState');
-        kv.put(commentatorMemory, 'commentatorMemory');
-        kv.put(fantasyState, 'fantasyState');
+    // Mirror compact snapshot to localStorage so unexpected reloads or IDB hiccups never lose Eternal League progress
+    const backupOk = this.writeEmergencyBackup(
+      stampedLeague,
+      athletes,
+      commentatorMemory,
+      fantasyState,
+      trimmedMatches,
+    );
 
-        const athleteStore = tx.objectStore(STORE_ATHLETES);
-        for (const a of athletes) {
-          athleteStore.put(a);
-        }
+    if (idbOk) {
+      this.status.backend = 'indexeddb';
+      this.status.lastSuccessfulSaveAt = now;
+      this.status.lastError = null;
+      return true;
+    }
 
-        if (newMatches.length > 0) {
-          const matchStore = tx.objectStore(STORE_MATCHES);
-          for (const m of newMatches) {
-            matchStore.put(m);
-          }
-        }
+    if (backupOk) {
+      this.status.backend = 'localstorage_backup';
+      this.status.lastSuccessfulSaveAt = now;
+      this.status.lastError = 'IndexedDB write failed; saved to localStorage backup';
+      this.status.saveFailures += 1;
+      return true;
+    }
 
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
+    this.status.backend = 'memory';
+    this.status.saveFailures += 1;
+    this.status.lastError = 'Both IndexedDB and localStorage backup unavailable';
+    return false;
   }
 
   public async saveFantasyOnly(fantasyState: FantasyRosterState): Promise<void> {
@@ -255,6 +407,13 @@ class EternalLeagueDB {
   public async resetAll(): Promise<void> {
     this.resetGeneration += 1;
     this.memoryFallback.clear();
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.removeItem(EMERGENCY_BACKUP_KEY);
+      } catch {
+        // ignore
+      }
+    }
     const db = await this.open();
     if (!db) return;
     await new Promise<void>((resolve) => {

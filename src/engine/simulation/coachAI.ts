@@ -279,6 +279,8 @@ export function createDefaultCoachLearning(
     successfulEscapes: 0,
     failedFormationChanges: 0,
     vsOpponentDoctrineBias: {},
+    counterDoctrineStats: {},
+    seasonSnapshots: [],
   };
 }
 
@@ -335,6 +337,20 @@ export function normalizeCoachState(coach: CoachState): CoachState {
     successfulEscapes: rawLearning?.successfulEscapes ?? 0,
     failedFormationChanges: rawLearning?.failedFormationChanges ?? 0,
     vsOpponentDoctrineBias: { ...(rawLearning?.vsOpponentDoctrineBias ?? {}) },
+    counterDoctrineStats: rawLearning?.counterDoctrineStats
+      ? Object.fromEntries(
+          Object.entries(rawLearning.counterDoctrineStats).map(([k, v]) => [
+            k,
+            { attempts: v.attempts ?? 0, wins: v.wins ?? 0, assists: v.assists ?? 0 },
+          ]),
+        )
+      : {},
+    seasonSnapshots: Array.isArray(rawLearning?.seasonSnapshots)
+      ? rawLearning.seasonSnapshots.map((s) => ({
+          ...s,
+          doctrineWinRates: { ...(s.doctrineWinRates ?? {}) },
+        }))
+      : [],
   };
   const currentDoctrine: StrategicDoctrineId =
     coach.currentDoctrine && DOCTRINE_PROFILES[coach.currentDoctrine]
@@ -400,6 +416,9 @@ export interface CoachRuntimeState {
   letThemFightDuration: number;
   objective: string;
   lastInstruction: string;
+  counterTargetFaction?: FactionId | null;
+  counterTargetDoctrine?: StrategicDoctrineId | null;
+  counterReason?: string | null;
   predatorThreat: number;
   preyPreservation: number;
   urgency: number;
@@ -1294,6 +1313,7 @@ export function evaluateCoachStrategy(
   tickCount: number,
   standings?: Record<FactionId, FactionStanding>,
   opposingPredatorDoctrine?: StrategicDoctrineId,
+  opposingPreyDoctrine?: StrategicDoctrineId,
 ): StrategyEvaluationResult {
   const faction = coach.faction;
   const model = buildFactionWorldModel(
@@ -1349,10 +1369,23 @@ export function evaluateCoachStrategy(
   } else {
     const oppKey = (d: StrategicDoctrineId) =>
       opposingPredatorDoctrine ? `${opposingPredatorDoctrine}:${d}` : '';
+    const preyOppKey = (d: StrategicDoctrineId) =>
+      opposingPreyDoctrine ? `prey:${opposingPreyDoctrine}:${d}` : '';
     const oppBias = (d: StrategicDoctrineId) =>
-      opposingPredatorDoctrine ? (l.vsOpponentDoctrineBias[oppKey(d)] ?? 0) : 0;
+      (opposingPredatorDoctrine ? (l.vsOpponentDoctrineBias[oppKey(d)] ?? 0) : 0) +
+      (opposingPreyDoctrine ? (l.vsOpponentDoctrineBias[preyOppKey(d)] ?? 0) * 0.85 : 0);
 
-    // 1. SANDWICH: strong when prey & predators are within herding range and urgency is rising
+    // Counter-Doctrine Intelligence (pure tactical positioning & disruption, zero combat bonuses)
+    const intel = clamp(p.strategicIntelligence / 100, 0.55, 1.0);
+    const preyUsingShield = opposingPreyDoctrine === 'living_shield';
+    const predUsingShield = opposingPredatorDoctrine === 'living_shield';
+    const predUsingBait = opposingPredatorDoctrine === 'bait';
+    const predUsingSandwich = opposingPredatorDoctrine === 'sandwich';
+    const preyPassive =
+      opposingPreyDoctrine === 'protected_prey' ||
+      opposingPreyDoctrine === 'let_them_fight';
+
+    // 1. SANDWICH: strong when prey & predators are within herding range, urgency rises, or countering Living Shield / passive prey
     scores.sandwich =
       0.5 +
       (1 - clamp(model.distPreyToPred / 34, 0, 1)) * 0.26 +
@@ -1361,22 +1394,29 @@ export function evaluateCoachStrategy(
       (p.deception / 100) * 0.14 +
       (nextPhase === 'INDIRECT_WARFARE' ? 0.12 : 0) +
       (nextPhase === 'PROTECTOR_CRISIS' ? -0.22 : 0) +
+      (preyUsingShield ? 0.28 * intel : 0) +
+      (predUsingShield ? 0.26 * intel : 0) +
+      (preyPassive ? 0.12 * intel : 0) +
       l.doctrinePreference.sandwich +
       oppBias('sandwich');
 
-    // 2. LIVING SHIELD: strong when predators threaten us and prey can act as local physical barrier
+    // 2. LIVING SHIELD: strong when predators threaten us, or countering Bait / Sandwich; de-prioritised vs mirror Living Shield
     scores.living_shield =
       0.5 +
       model.predatorThreat * 0.36 +
       model.preyPreservation * 0.24 +
       (p.discipline / 100) * 0.22 +
       (effectivePatience / 100) * 0.14 +
-      (nextPhase === 'PROTECTOR_CRISIS' ? 0.2 : 0) -
+      (nextPhase === 'PROTECTOR_CRISIS' ? 0.2 : 0) +
+      (predUsingBait ? 0.14 * intel : 0) +
+      (predUsingSandwich ? 0.14 * intel : 0) -
+      (preyUsingShield ? 0.16 * intel : 0) -
+      (predUsingShield ? 0.1 * intel : 0) -
       model.urgency * 0.08 +
       l.doctrinePreference.living_shield +
       oppBias('living_shield');
 
-    // 3. BAIT: strong when predators actively pursue us and we have stamina/deception to drag them to prey
+    // 3. BAIT: strong when predators pursue us OR when pulling a shielding predator away from a Living Shield
     scores.bait =
       0.5 +
       model.predatorPursuingOwnRatio * 0.34 +
@@ -1385,6 +1425,9 @@ export function evaluateCoachStrategy(
       (effectiveRisk / 100) * 0.16 +
       model.urgency * 0.18 +
       (nextPhase === 'INDIRECT_WARFARE' ? 0.12 : 0) +
+      (preyUsingShield ? 0.28 * intel : 0) +
+      (predUsingShield ? 0.24 * intel : 0) +
+      (preyPassive ? 0.08 * intel : 0) +
       l.doctrinePreference.bait +
       oppBias('bait');
 
@@ -1395,7 +1438,9 @@ export function evaluateCoachStrategy(
       (model.preyCount <= 2 && model.predCount >= 2 ? 0.52 : 0) +
       (effectivePatience / 100) * 0.14 +
       (p.foresight / 100) * 0.16 +
-      (nextPhase === 'PROTECTOR_CRISIS' ? 0.38 : 0) -
+      (nextPhase === 'PROTECTOR_CRISIS' ? 0.38 : 0) +
+      (predUsingBait ? 0.1 * intel : 0) -
+      (preyUsingShield ? 0.1 * intel : 0) -
       model.urgency * 0.38 +
       l.doctrinePreference.protected_prey +
       oppBias('protected_prey');
@@ -1414,6 +1459,7 @@ export function evaluateCoachStrategy(
       (1 - model.ownAvgStamina / 100) * 0.4 +
       (effectivePatience / 100) * 0.16 +
       (p.emotionalControl / 100) * 0.12 -
+      (predUsingShield || preyUsingShield ? 0.14 * intel : 0) -
       durationDecay -
       model.urgency * 0.62 -
       (model.overtimeActive ? 0.55 : 0) +
@@ -1518,12 +1564,67 @@ export function evaluateCoachStrategy(
       previousFormation === 'blitz_rush'
     ) {
       chosenFormation = p.discipline >= 80 ? 'phalanx_shield' : 'evasive_kite';
+    } else if (
+      (opposingPreyDoctrine === 'living_shield' ||
+        opposingPredatorDoctrine === 'living_shield') &&
+      (chosenDoctrine === 'sandwich' || chosenDoctrine === 'bait') &&
+      previousFormation !== 'wing_flank'
+    ) {
+      // Safe flanking disruption against Living Shield without arbitrary combat bonuses
+      chosenFormation = 'wing_flank';
     }
   }
   const changedFormation = chosenFormation !== previousFormation;
   if (changedFormation) {
     runtime.lastFormationSwitchTime = clock;
   }
+
+  // Record active Counter-Doctrine metadata for steering & RPSN broadcast graphics
+  const predFaction = FACTIONS[faction].predator;
+  const preyFaction = FACTIONS[faction].prey;
+  let counterTargetFaction: FactionId | null = null;
+  let counterTargetDoctrine: StrategicDoctrineId | null = null;
+  let counterReason: string | null = null;
+  if (nextPhase !== 'EXECUTION' && nextPhase !== 'DESPERATE_SURVIVAL') {
+    if (
+      opposingPreyDoctrine === 'living_shield' &&
+      (chosenDoctrine === 'bait' || chosenDoctrine === 'sandwich')
+    ) {
+      counterTargetFaction = preyFaction;
+      counterTargetDoctrine = 'living_shield';
+      counterReason =
+        chosenDoctrine === 'bait'
+          ? `Luring ${FACTIONS[predFaction].name} off ${FACTIONS[preyFaction].name}'s Living Shield`
+          : `Wide flanking disruption around ${FACTIONS[preyFaction].name}'s Living Shield`;
+    } else if (
+      opposingPredatorDoctrine === 'living_shield' &&
+      (chosenDoctrine === 'sandwich' || chosenDoctrine === 'bait')
+    ) {
+      counterTargetFaction = predFaction;
+      counterTargetDoctrine = 'living_shield';
+      counterReason =
+        chosenDoctrine === 'sandwich'
+          ? `Flanking wide to split ${FACTIONS[predFaction].name}'s Living Shield`
+          : `Baiting to pull ${FACTIONS[predFaction].name} out of Living Shield`;
+    } else if (
+      opposingPredatorDoctrine === 'bait' &&
+      (chosenDoctrine === 'living_shield' || chosenDoctrine === 'protected_prey')
+    ) {
+      counterTargetFaction = predFaction;
+      counterTargetDoctrine = 'bait';
+      counterReason = `Holding discipline against ${FACTIONS[predFaction].name}'s Bait trap`;
+    } else if (
+      opposingPredatorDoctrine === 'sandwich' &&
+      chosenDoctrine === 'living_shield'
+    ) {
+      counterTargetFaction = predFaction;
+      counterTargetDoctrine = 'sandwich';
+      counterReason = `Anchoring shelter against ${FACTIONS[predFaction].name}'s Sandwich pinch`;
+    }
+  }
+  runtime.counterTargetFaction = counterTargetFaction;
+  runtime.counterTargetDoctrine = counterTargetDoctrine;
+  runtime.counterReason = counterReason;
 
   // Assign tactical roles to all alive athletes of this faction
   const aliveOwn = canonicalAthletes.filter(
@@ -1619,6 +1720,9 @@ export function buildFactionStrategicSnapshot(
     objective: runtime.objective,
     lastInstruction: runtime.lastInstruction,
     lastDoctrineSwitchTime: Number(runtime.lastDoctrineSwitchTime.toFixed(1)),
+    counterTargetFaction: runtime.counterTargetFaction ?? null,
+    counterTargetDoctrine: runtime.counterTargetDoctrine ?? null,
+    counterReason: runtime.counterReason ?? null,
     roleCounts,
     arrows: runtime.arrows.map((a) => ({ ...a })),
   };
@@ -1923,7 +2027,16 @@ export function adaptCoachAfterMatch(
     );
   }
 
-  // 8. Opponent-coach matchup learning (bounded, dampened when excessively passive)
+  // 8. Opponent-coach matchup & counter-doctrine learning (tracks both predator & prey opposing doctrines)
+  const preyPrimaryDoc =
+    telemetry?.primaryDoctrine[prey] ??
+    archive.doctrinesUsed?.[prey] ??
+    allCoaches?.[prey]?.currentDoctrine;
+
+  const nextCounterStats: Record<string, { attempts: number; wins: number; assists: number }> = {
+    ...(coach.learning.counterDoctrineStats ?? {}),
+  };
+
   if (predPrimaryDoc && primaryDoctrine !== 'let_them_fight') {
     const mKey = `${predPrimaryDoc}:${primaryDoctrine}`;
     const prevVal = nextVsOpp[mKey] ?? 0;
@@ -1932,6 +2045,29 @@ export function adaptCoachAfterMatch(
       -0.24,
       0.24,
     );
+    const statKey = `pred:${predPrimaryDoc}->${primaryDoctrine}`;
+    const prevStat = nextCounterStats[statKey] ?? { attempts: 0, wins: 0, assists: 0 };
+    nextCounterStats[statKey] = {
+      attempts: prevStat.attempts + 1,
+      wins: prevStat.wins + (won ? 1 : 0),
+      assists: prevStat.assists + matchIndirectAssists,
+    };
+  }
+  if (preyPrimaryDoc && primaryDoctrine !== 'let_them_fight') {
+    const pKey = `prey:${preyPrimaryDoc}:${primaryDoctrine}`;
+    const prevVal = nextVsOpp[pKey] ?? 0;
+    nextVsOpp[pKey] = clamp(
+      prevVal + baseOutcomeSignal * passiveDamp * lr * 0.55,
+      -0.24,
+      0.24,
+    );
+    const statKey = `prey:${preyPrimaryDoc}->${primaryDoctrine}`;
+    const prevStat = nextCounterStats[statKey] ?? { attempts: 0, wins: 0, assists: 0 };
+    nextCounterStats[statKey] = {
+      attempts: prevStat.attempts + 1,
+      wins: prevStat.wins + (won ? 1 : 0),
+      assists: prevStat.assists + matchIndirectAssists,
+    };
   }
 
   // 9. Gentle personality-anchor regularization (prevents coaches collapsing into clones!)
@@ -2080,9 +2216,63 @@ export function adaptCoachAfterMatch(
       failedFormationChanges:
         coach.learning.failedFormationChanges + failedFormChanges,
       vsOpponentDoctrineBias: nextVsOpp,
+      counterDoctrineStats: nextCounterStats,
+      seasonSnapshots: coach.learning.seasonSnapshots ?? [],
     },
     rationale,
     adaptationCount: coach.adaptationCount + (adapted ? 1 : 0),
     recentResults: updatedHistory,
+  };
+}
+
+/**
+ * Records a compact end-of-season coach learning snapshot so multi-season
+ * doctrine effectiveness and learning trajectories are preserved across infinite seasons.
+ */
+export function recordCoachSeasonSnapshot(
+  rawCoach: CoachState,
+  completedSeason: number,
+  totalMatchesCompleted: number,
+): CoachState {
+  const coach = normalizeCoachState(rawCoach);
+  const l = coach.learning;
+  const doctrineWinRates: Partial<Record<StrategicDoctrineId, number>> = {};
+  let topDoctrine: StrategicDoctrineId = coach.currentDoctrine;
+  let bestPref = -Infinity;
+
+  for (const d of DOCTRINE_LIST) {
+    const used = l.doctrineUsageCount[d] ?? 0;
+    if (used > 0) {
+      doctrineWinRates[d] = Number(((l.doctrineWinCount[d] ?? 0) / used).toFixed(3));
+    }
+    if (d !== 'scattered_survival' && d !== 'total_execution') {
+      const pref = l.doctrinePreference[d] ?? 0;
+      if (pref > bestPref) {
+        bestPref = pref;
+        topDoctrine = d;
+      }
+    }
+  }
+
+  const prevSnaps = (l.seasonSnapshots ?? []).filter((s) => s.season !== completedSeason);
+  const nextSnaps = [
+    ...prevSnaps,
+    {
+      season: completedSeason,
+      matchesCompleted: totalMatchesCompleted,
+      topDoctrine,
+      preyPreservationBias: Number(l.preyPreservationBias.toFixed(3)),
+      aggressionBias: Number((l.aggressionBias ?? 0).toFixed(3)),
+      patienceBias: Number((l.patienceBias ?? 0).toFixed(3)),
+      doctrineWinRates,
+    },
+  ].slice(-24);
+
+  return {
+    ...coach,
+    learning: {
+      ...l,
+      seasonSnapshots: nextSnaps,
+    },
   };
 }

@@ -6,8 +6,14 @@ import {
   MatchArchiveRecord,
   StrategicDoctrineId,
 } from '../../types/league';
+import { FanEventManager } from '../broadcast/fanEventManager';
 import { LeagueController } from '../LeagueController';
 import { leagueDB } from '../persistence/db';
+import {
+  ActivePlayAndAssistTracker,
+  AthletePosSnap,
+  MonitorFactionContext,
+} from './activePlayMonitor';
 import {
   closestPointInHexagon,
   computeHexBoundaryAvoidance,
@@ -40,6 +46,7 @@ import {
   DEFAULT_COACH_PERSONALITIES,
   DOCTRINE_LIST,
   DOCTRINE_PROFILES,
+  recordCoachSeasonSnapshot,
 } from './coachAI';
 import { calculateAthleteMatchFantasyPoints } from './fantasyScoring';
 import {
@@ -1874,6 +1881,332 @@ function run1000MatchStrategicBenchmark(): void {
       `  ${c.name.padEnd(22)} (${f.toUpperCase()}) | prey=${c.learning.preyPreservationBias.toFixed(3)} | aggr=${(c.learning.aggressionBias ?? 0).toFixed(3)} | pat=${(c.learning.patienceBias ?? 0).toFixed(3)} | betray=${c.learning.betrayalTimingBias.toFixed(3)} | top=[${top2}] | assists=${c.learning.indirectAssists ?? 0} | prem=${c.learning.prematureWipeoutsCommitted} | warn=${c.learning.passivityWarningsReceived ?? 0}`,
     );
   }
+  console.log('\nCounter-Doctrine Effectiveness Summary:');
+  for (const f of FACTION_LIST) {
+    const stats = Object.entries(coaches[f].learning.counterDoctrineStats ?? {})
+      .sort((a, b) => b[1].attempts - a[1].attempts)
+      .slice(0, 4)
+      .map(
+        ([k, v]) =>
+          `${k}:${v.wins}/${v.attempts}W(${((v.wins / Math.max(1, v.attempts)) * 100).toFixed(1)}%,ast=${v.assists})`,
+      )
+      .join(' | ');
+    console.log(`  ${coaches[f].name.padEnd(22)} (${f.toUpperCase()}) | ${stats || 'none'}`);
+  }
+}
+
+function testCounterDoctrineVsLivingShield(): void {
+  const athletes = createInitialAthletes();
+  const coaches = createInitialCoaches();
+
+  // Force Paper (Rock's predator) into Living Shield, and verify Rock recognises & counters it
+  coaches.paper.currentDoctrine = 'living_shield';
+  coaches.paper.currentTactic = 'phalanx_shield';
+  coaches.rock.currentDoctrine = 'let_them_fight';
+
+  const sim = new BattleSimulation('COUNTER-LS-TEST', 1, 1, 1, athletes, coaches, 777421);
+  // Keep Paper in living_shield for first 3 seconds so Rock evaluates and deploys counterplay
+  let rockCounterDetected = false;
+  let rockCounterDoctrine: StrategicDoctrineId | null = null;
+  for (let t = 0; t < 120 && !sim.finished; t++) {
+    sim.coachRuntime.paper.doctrine = 'living_shield';
+    sim.coachRuntime.paper.lastDoctrineSwitchTime = sim.clock;
+    sim.stepFixed();
+    const rockSnap = sim.getStrategicSnapshots().rock;
+    if (rockSnap.counterTargetDoctrine === 'living_shield') {
+      rockCounterDetected = true;
+      rockCounterDoctrine = rockSnap.doctrine;
+    }
+  }
+  assert.ok(
+    rockCounterDetected,
+    'Rock coach must recognise Paper using Living Shield and populate counterTargetDoctrine',
+  );
+  assert.ok(
+    rockCounterDoctrine === 'bait' || rockCounterDoctrine === 'sandwich',
+    `Rock should deploy Bait or Sandwich counterplay vs Living Shield (got ${rockCounterDoctrine})`,
+  );
+
+  // Verify counterDoctrineStats and multi-season recordCoachSeasonSnapshot tracking
+  while (!sim.finished) sim.stepFixed();
+  const archive = sim.buildArchiveRecord(true, ['counter test']);
+  const adaptedRock = adaptCoachAfterMatch(
+    coaches.rock,
+    archive,
+    createInitialStandings(),
+    coaches,
+  );
+  assert.ok(
+    Object.keys(adaptedRock.learning.counterDoctrineStats ?? {}).length > 0,
+    'adaptCoachAfterMatch must record counterDoctrineStats entries',
+  );
+  const snapped = recordCoachSeasonSnapshot(adaptedRock, 1, 18);
+  assert.equal(
+    snapped.learning.seasonSnapshots?.length,
+    1,
+    'recordCoachSeasonSnapshot must append multi-season learning snapshot',
+  );
+  console.log(
+    `[PASS] Test 22: Counter-Doctrine vs Living Shield verified (detected=${rockCounterDetected}, deployed=${rockCounterDoctrine}, statsKeys=${Object.keys(adaptedRock.learning.counterDoctrineStats ?? {}).length}, seasonSnapshots=${snapped.learning.seasonSnapshots?.length}).`,
+  );
+}
+
+function testSyntheticDeliberateStallingActivePlayMonitor(): void {
+  const athletes = createInitialAthletes();
+  const coaches = createInitialCoaches();
+  const sim = new BattleSimulation('SYNTH-STALL', 1, 1, 1, athletes, coaches, 555001);
+  const tracker = new ActivePlayAndAssistTracker('SYNTH-STALL');
+
+  // Construct synthetic deliberate-stalling scenario:
+  // Rock sits completely disengaged on North edge (z = -24) with zero predators near,
+  // Paper sits far Southeast, Scissors sits far Southwest -> zero valid restraint justification
+  // (preyCount = 11, predCount = 11, preyPreservation = 0.2).
+  const snapMap = new Map<string, AthletePosSnap>();
+  const setPositions = (rockZ: number, rockVx: number, rockVz: number) => {
+    snapMap.clear();
+    for (const a of sim.athletes) {
+      a.alive = true;
+      if (a.faction === 'rock') {
+        a.x = -5 + (a.number % 11) * 1.0;
+        a.z = rockZ;
+        a.vx = rockVx;
+        a.vz = rockVz;
+      } else if (a.faction === 'scissors') {
+        a.x = -12 + (a.number % 11) * 1.0;
+        a.z = 14;
+        a.vx = 0;
+        a.vz = 0;
+      } else {
+        a.x = 12 + (a.number % 11) * 0.5;
+        a.z = 14;
+        a.vx = 0;
+        a.vz = 0;
+      }
+      snapMap.set(a.id, { x: a.x, z: a.z, vx: a.vx, vz: a.vz });
+    }
+  };
+
+  const makeContexts = (): Record<FactionId, MonitorFactionContext> => ({
+    rock: {
+      doctrine: 'let_them_fight',
+      preyPreservation: 0.15,
+      predatorThreat: 0.2,
+      ownCount: 11,
+      predCount: 11,
+      preyCount: 11,
+      distPreyToPred: 24,
+    },
+    paper: {
+      doctrine: 'let_them_fight',
+      preyPreservation: 0.15,
+      predatorThreat: 0.2,
+      ownCount: 11,
+      predCount: 11,
+      preyCount: 11,
+      distPreyToPred: 24,
+    },
+    scissors: {
+      doctrine: 'let_them_fight',
+      preyPreservation: 0.15,
+      predatorThreat: 0.2,
+      ownCount: 11,
+      predCount: 11,
+      preyCount: 11,
+      distPreyToPred: 24,
+    },
+  });
+
+  // Phase 1: 14.0 seconds of deliberate stalling (420 ticks at 30Hz)
+  // Opening 2.0s deployment grace period -> PASSIVITY_WARNING at ~8.0s (6.0s inactive) and ENGAGEMENT_ORDER at ~13.0s (11.0s inactive)
+  let clock = 0;
+  for (let i = 0; i < 420; i++) {
+    clock += SIM_FIXED_DT;
+    setPositions(-24, 0, 0);
+    tracker.observeTick(clock, SIM_FIXED_DT, clock, sim.athletes, snapMap, makeContexts());
+  }
+
+  const rockEventsPhase1 = tracker.refereeEvents.filter((e) => e.faction === 'rock');
+  const warningEv = rockEventsPhase1.find((e) => e.type === 'PASSIVITY_WARNING');
+  const orderEv = rockEventsPhase1.find((e) => e.type === 'ENGAGEMENT_ORDER');
+  assert.ok(warningEv, 'Deliberate stalling must trigger PASSIVITY_WARNING');
+  assert.ok(orderEv, 'Prolonged deliberate stalling (>11s) must trigger ENGAGEMENT_ORDER');
+  assert.ok(
+    warningEv!.inactiveSeconds >= 6.0 && warningEv!.time >= 7.9 && warningEv!.time <= 8.3,
+    `PASSIVITY_WARNING should fire after 6.0s inactive (clock ~8.0s, got t=${warningEv!.time}s, inactive=${warningEv!.inactiveSeconds}s)`,
+  );
+  assert.ok(
+    orderEv!.inactiveSeconds >= 11.0 && orderEv!.time >= 12.9 && orderEv!.time <= 13.3,
+    `ENGAGEMENT_ORDER should fire after 11.0s inactive (clock ~13.0s, got t=${orderEv!.time}s, inactive=${orderEv!.inactiveSeconds}s)`,
+  );
+
+  // Phase 2: Rock re-engages aggressively toward Scissors for 2.5 seconds (75 ticks)
+  // Must emit WARNING_CLEARED and restore PLAY_ON without modifying athlete states
+  for (let i = 0; i < 75; i++) {
+    clock += SIM_FIXED_DT;
+    // Move Rock briskly toward Scissors at (-12.. -2, z=14)
+    setPositions(6 + i * 0.08, -2.5, 6.2);
+    tracker.observeTick(clock, SIM_FIXED_DT, clock, sim.athletes, snapMap, makeContexts());
+  }
+
+  const clearedEv = tracker.refereeEvents.find(
+    (e) => e.faction === 'rock' && e.type === 'WARNING_CLEARED',
+  );
+  assert.ok(clearedEv, 'Re-engaging after warning must emit WARNING_CLEARED');
+  const summary = tracker.getActivePlaySummary();
+  assert.equal(summary.rock.currentStatus, 'PLAY_ON', 'Rock status must return to PLAY_ON');
+  assert.equal(
+    sim.athletes.filter((a) => a.alive).length,
+    33,
+    'Active Play Monitor is strictly observation-only (zero eliminations/penalties)',
+  );
+
+  console.log(
+    `[PASS] Test 23: Synthetic deliberate-stalling Active Play monitor verified (PASSIVITY_WARNING @ ${warningEv!.time}s -> ENGAGEMENT_ORDER @ ${orderEv!.time}s -> WARNING_CLEARED @ ${clearedEv!.time}s, 0 penalties).`,
+  );
+}
+
+function testBroadcastAndFanEventOutcomeInvariance(): void {
+  const athletes = createInitialAthletes();
+  const coaches = createInitialCoaches();
+
+  // Match A: pure headless simulation
+  const base = runHeadlessMatch('INV-BC-1', 1, 1, 1, athletes, coaches, 808999);
+
+  // Match B: identical seed stepped alongside an active cosmetic FanEventManager ticking every frame
+  const simB = new BattleSimulation('INV-BC-1', 1, 1, 1, athletes, coaches, 808999);
+  const fanMgr = new FanEventManager({ enabled: true, minIntervalSec: 1 });
+  assert.equal(fanMgr.getConfig().psychologicalEffectsEnabled, false);
+  assert.equal(fanMgr.getConfig().crowdPenaltiesEnabled, false);
+
+  let fanEventsTriggered = 0;
+  let lastFanId: string | null = null;
+  let fakeWallMs = 1_700_000_000_000;
+  while (!simB.finished) {
+    simB.stepFixed();
+    fakeWallMs += 333;
+    const ev = fanMgr.tick(fakeWallMs, {
+      segment: 'live_match',
+      matchClock: simB.clock,
+      overtimeActive: simB.overtimeActive,
+      aliveCounts: simB.getAliveCounts(),
+      recentEliminationAgeSec: 4.0,
+      refereeActive: false,
+      crowdHype: simB.crowdHype,
+      leaderFaction: 'rock',
+    });
+    if (ev && ev.id !== lastFanId) {
+      lastFanId = ev.id;
+      fanEventsTriggered += 1;
+      assert.equal(ev.cosmeticOnly, true);
+    }
+  }
+  const archiveB = simB.buildArchiveRecord(true, ['invariance test']);
+
+  assert.equal(archiveB.winner, base.archive.winner, 'Winner must be bit-identical');
+  assert.equal(archiveB.durationSeconds, base.archive.durationSeconds, 'Duration must be bit-identical');
+  assert.deepEqual(archiveB.finalCounts, base.archive.finalCounts, 'Final counts must be bit-identical');
+  assert.deepEqual(
+    archiveB.eliminationsByFaction,
+    base.archive.eliminationsByFaction,
+    'Eliminations must be bit-identical',
+  );
+  assert.equal(archiveB.mvp.athleteId, base.archive.mvp.athleteId, 'MVP must be bit-identical');
+  assert.ok(fanEventsTriggered >= 1, 'Cosmetic fan events should trigger during calm periods');
+
+  console.log(
+    `[PASS] Test 24: Broadcast mode & Living Crowd cosmetic fan events verified 100% outcome-invariant (winner=${archiveB.winner}, dur=${archiveB.durationSeconds}s, cosmeticEvents=${fanEventsTriggered}).`,
+  );
+}
+
+async function testExtendedContinuousOperationAndRecovery(): Promise<void> {
+  await leagueDB.resetAll();
+  const controller = new LeagueController(
+    {},
+    { broadcastMode: true, targetFps: 30, creatorSupportUrl: 'https://example.org/rpsn' },
+  );
+  await controller.initialize();
+
+  // Simulate 3 full seasons (54 consecutive matches) autonomously + test duplicate commit blocking
+  const TOTAL_CONTINUOUS_MATCHES = MATCHES_PER_WEEK * WEEKS_PER_SEASON * 3; // 54 matches
+  const seenIds = new Set<string>();
+  let lastCommittedArchive: MatchArchiveRecord | null = null;
+  let lastCommittedSim: BattleSimulation | null = null;
+
+  for (let i = 0; i < TOTAL_CONTINUOUS_MATCHES; i++) {
+    const state = controller.getUIState();
+    const matchId = createStableMatchId(
+      state.leagueState.season,
+      state.leagueState.week,
+      state.leagueState.matchInWeek,
+    );
+    assert.equal(seenIds.has(matchId), false, `Duplicate scheduled match ID ${matchId}`);
+    seenIds.add(matchId);
+
+    const { sim, archive } = runHeadlessMatch(
+      matchId,
+      state.leagueState.season,
+      state.leagueState.week,
+      state.leagueState.matchInWeek,
+      state.athletes,
+      state.leagueState.coaches,
+      400000 + i * 71,
+      state.leagueState.standings,
+    );
+    const res = controller.commitMatchResults(sim, archive);
+    assert.equal(res.committed, true, `Match ${i + 1} (${matchId}) must commit cleanly`);
+    lastCommittedArchive = archive;
+    lastCommittedSim = sim;
+  }
+
+  // Attempt duplicate commit of already-completed fixture -> MUST be rejected!
+  assert.ok(lastCommittedSim && lastCommittedArchive);
+  const dupRes = controller.commitMatchResults(lastCommittedSim!, lastCommittedArchive!);
+  assert.equal(dupRes.committed, false, 'Duplicate commit must be blocked');
+
+  const finalUi = controller.getUIState();
+  assert.equal(finalUi.leagueState.totalMatchesCompleted, TOTAL_CONTINUOUS_MATCHES);
+  assert.equal(finalUi.leagueState.season, 4, '3 full 18-match seasons must advance to Season 4');
+  assert.equal(finalUi.memory.seasonChampions.length, 3, '3 Season Champions must be crowned');
+  for (const f of FACTION_LIST) {
+    assert.equal(
+      finalUi.leagueState.coaches[f].learning.seasonSnapshots?.length,
+      3,
+      `Coach ${f} must have 3 recorded multi-season learning snapshots`,
+    );
+  }
+
+  // Verify persistence round-trip preserves Eternal League without duplicate matches
+  await leagueDB.saveBundle(
+    finalUi.leagueState,
+    finalUi.athletes,
+    finalUi.memory,
+    finalUi.fantasy,
+    finalUi.matches,
+  );
+  const reloaded = await leagueDB.loadAll();
+  assert.ok(reloaded, 'Reloaded persisted bundle must exist');
+  assert.equal(
+    reloaded!.leagueState.totalMatchesCompleted,
+    TOTAL_CONTINUOUS_MATCHES,
+    'Reloaded Eternal League must preserve exact completed match count',
+  );
+  const uniqueReloadedIds = new Set(reloaded!.matches.map((m) => m.id));
+  assert.equal(
+    uniqueReloadedIds.size,
+    reloaded!.matches.length,
+    'Reloaded archive must contain zero duplicate match IDs',
+  );
+
+  const diag = controller.getDiagnostics();
+  assert.ok(
+    diag.duplicateCommitsPrevented >= 1,
+    'Diagnostics must record prevented duplicate commit incident',
+  );
+
+  controller.dispose();
+  console.log(
+    `[PASS] Test 25: Extended 3-season (${TOTAL_CONTINUOUS_MATCHES}-match) autonomous operation, coach season snapshots, persistence reload, and duplicate-commit recovery verified (dupBlocked=${diag.duplicateCommitsPrevented}).`,
+  );
 }
 
 async function main(): Promise<void> {
@@ -1896,6 +2229,10 @@ async function main(): Promise<void> {
   testLivingShieldLocalAlignment();
   testBetrayalReadinessGating();
   testActivePlayRefereeAndIndirectAssistAttribution();
+  testCounterDoctrineVsLivingShield();
+  testSyntheticDeliberateStallingActivePlayMonitor();
+  testBroadcastAndFanEventOutcomeInvariance();
+  await testExtendedContinuousOperationAndRecovery();
   run1000MatchStrategicBenchmark();
   console.log('\nALL SIMULATION VERIFICATION TESTS PASSED.');
 }

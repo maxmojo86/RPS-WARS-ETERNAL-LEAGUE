@@ -276,7 +276,7 @@ async function testSeasonFinaleCommentarySnapshot(): Promise<void> {
     'Analyst turn 4 must reference completed Season 1 standings & champion points',
   );
   assert.ok(
-    !spy.lastPanelLines[3].text.includes('0 points'),
+    !/\b0 points\b/.test(spy.lastPanelLines[3].text),
     'Analyst turn 4 must never reference reset 0-point standings',
   );
 

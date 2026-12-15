@@ -125,23 +125,84 @@ export class StadiumAudioEngine {
   }
 
   public playWhistle(): void {
+    this.playRefereeWhistle('kickoff');
+  }
+
+  public playRefereeWhistle(
+    pattern: 'kickoff' | 'warning' | 'engagement' | 'overtime' | 'var' | 'final',
+  ): void {
     if (!this.enabled || !this.ctx) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const gain = this.ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(2150, now);
-    osc.frequency.setValueAtTime(2260, now + 0.08);
-    osc.frequency.setValueAtTime(2100, now + 0.18);
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
 
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.065, now + 0.03);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+    const triggerBlast = (
+      offset: number,
+      duration: number,
+      baseFreq: number,
+      peakGain: number,
+    ) => {
+      const start = now + offset;
+      const osc = ctx.createOscillator();
+      const lfo = ctx.createOscillator();
+      const lfoGain = ctx.createGain();
+      const gain = ctx.createGain();
 
-    osc.connect(gain);
-    gain.connect(this.ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.38);
+      // Pea-whistle flutter (29 Hz modulation around ~2.35 kHz)
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(baseFreq, start);
+      osc.frequency.linearRampToValueAtTime(baseFreq + 95, start + duration * 0.35);
+      osc.frequency.linearRampToValueAtTime(baseFreq - 40, start + duration);
+
+      lfo.type = 'sine';
+      lfo.frequency.setValueAtTime(29, start);
+      lfoGain.gain.setValueAtTime(72, start);
+      lfo.connect(lfoGain);
+      lfoGain.connect(osc.frequency);
+
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(peakGain, start + 0.025);
+      gain.gain.setValueAtTime(peakGain * 0.9, start + Math.max(0.03, duration - 0.05));
+      gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      lfo.start(start);
+      osc.stop(start + duration + 0.02);
+      lfo.stop(start + duration + 0.02);
+    };
+
+    switch (pattern) {
+      case 'kickoff':
+        triggerBlast(0, 0.36, 2240, 0.068);
+        break;
+      case 'warning':
+        // Two brisk staccato warning pips
+        triggerBlast(0, 0.14, 2420, 0.062);
+        triggerBlast(0.19, 0.16, 2480, 0.066);
+        break;
+      case 'engagement':
+        // Urgent triple blast for Active Play Engagement Order
+        triggerBlast(0, 0.12, 2520, 0.068);
+        triggerBlast(0.16, 0.12, 2560, 0.072);
+        triggerBlast(0.32, 0.24, 2440, 0.074);
+        break;
+      case 'overtime':
+        // Rising prolonged overtime siren whistle
+        triggerBlast(0, 0.56, 2120, 0.074);
+        break;
+      case 'var':
+        // Distinctive twin-tone review chime + whistle
+        triggerBlast(0, 0.16, 2060, 0.052);
+        triggerBlast(0.22, 0.2, 2320, 0.056);
+        break;
+      case 'final':
+        // Classic sports final whistle: short, short, long
+        triggerBlast(0, 0.14, 2260, 0.07);
+        triggerBlast(0.2, 0.14, 2280, 0.07);
+        triggerBlast(0.4, 0.54, 2180, 0.08);
+        break;
+    }
   }
 
   public playVictoryFanfare(): void {

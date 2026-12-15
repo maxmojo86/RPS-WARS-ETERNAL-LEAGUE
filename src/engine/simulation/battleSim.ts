@@ -13,6 +13,7 @@ import {
   LiveAthleteState,
   MatchArchiveRecord,
   MatchStrategicTelemetry,
+  RefereeEvent,
   StrategicDoctrineId,
   StrategicEvent,
 } from '../../types/league';
@@ -114,6 +115,7 @@ export function getFormationLocalOffset(
 export interface BattleStepResult {
   newEliminations: EliminationEvent[];
   newStrategicEvents: StrategicEvent[];
+  newRefereeEvents: RefereeEvent[];
   finished: boolean;
   isDraw: boolean;
   drawReason: DrawReason;
@@ -152,6 +154,7 @@ export class BattleSimulation {
   public readonly season: number;
   public readonly week: number;
   public readonly matchInWeek: number;
+  public readonly overtimeStartSec: number;
 
   /** Athletes kept in caller-supplied array order for public inspection/rendering. */
   public athletes: LiveAthleteState[] = [];
@@ -285,8 +288,10 @@ export class BattleSimulation {
     coaches: Record<FactionId, CoachState>,
     seed?: number,
     standings?: Record<FactionId, FactionStanding>,
+    overtimeStartSec: number = OVERTIME_START_SEC,
   ) {
     this.matchId = matchId;
+    this.overtimeStartSec = overtimeStartSec;
     this.activePlayTracker = new ActivePlayAndAssistTracker(matchId);
     this.season = season;
     this.week = week;
@@ -351,6 +356,9 @@ export class BattleSimulation {
       rolesByAthleteId: new Map(),
       baitRunnerIds: [],
       arrows: [],
+      counterTargetFaction: null,
+      counterTargetDoctrine: null,
+      counterReason: null,
     };
   }
 
@@ -464,6 +472,14 @@ export class BattleSimulation {
     };
   }
 
+  public getLiveIndirectAssists(): Record<FactionId, number> {
+    return { ...this.activePlayTracker.indirectAssists };
+  }
+
+  public getRecentRefereeEvents(limit = 8): RefereeEvent[] {
+    return this.activePlayTracker.refereeEvents.slice(-limit).map((e) => ({ ...e }));
+  }
+
   private emitStrategicEvent(
     bucket: StrategicEvent[],
     event: Omit<StrategicEvent, 'id' | 'time'>,
@@ -498,6 +514,7 @@ export class BattleSimulation {
     for (const f of FACTION_LIST) {
       const runtime = this.coachRuntime[f];
       const predFaction = FACTIONS[f].predator;
+      const preyFaction = FACTIONS[f].prey;
       const evalRes = evaluateCoachStrategy(
         this.coaches[f],
         runtime,
@@ -512,6 +529,7 @@ export class BattleSimulation {
         this.tickCount,
         this.standings,
         prevDoctrines[predFaction],
+        prevDoctrines[preyFaction],
       );
       this.latestWorldModels[f] = evalRes.model;
       this.tactics[f] = runtime.formation;
@@ -596,6 +614,7 @@ export class BattleSimulation {
       return {
         newEliminations: [],
         newStrategicEvents: [],
+        newRefereeEvents: [],
         finished: true,
         isDraw: this.isDraw,
         drawReason: this.drawReason,
@@ -609,7 +628,7 @@ export class BattleSimulation {
     this.crowdHype = Math.max(22, this.crowdHype - dt * 2.6);
 
     // Contracting regular hexagonal overtime collapse
-    const otState = getOvertimeHexState(this.clock, OVERTIME_START_SEC);
+    const otState = getOvertimeHexState(this.clock, this.overtimeStartSec);
     this.overtimeActive = otState.active;
     this.overtimeRadius = otState.circumradius;
     const activeCircumradius = otState.active
@@ -623,6 +642,7 @@ export class BattleSimulation {
       return {
         newEliminations: [],
         newStrategicEvents: [],
+        newRefereeEvents: [],
         finished: true,
         isDraw: this.isDraw,
         drawReason: this.drawReason,
@@ -1321,7 +1341,30 @@ export class BattleSimulation {
           const cutZ = latVLen > 0.4 ? (latVz / latVLen) * Math.min(2.6, latVLen * 0.42) : 0;
 
           const side = slotIdx % 2 === 0 ? 1 : -1;
-          const wingLat = role === 'flanker' ? side * 2.2 : role === 'interceptor' ? side * 1.2 : 0;
+          const counteringPreyShield =
+            runtime.counterTargetDoctrine === 'living_shield' &&
+            runtime.counterTargetFaction === preyFaction;
+          const counteringPredShield =
+            runtime.counterTargetDoctrine === 'living_shield' &&
+            runtime.counterTargetFaction === predFaction;
+          // Pure positioning counterplay against Living Shield: wider safe flanking arc & angle disruption (no speed/combat bonuses)
+          const wingLat = counteringPreyShield
+            ? role === 'flanker'
+              ? side * 3.5
+              : role === 'pressure_runner'
+                ? side * 2.1
+                : role === 'interceptor'
+                  ? side * 1.5
+                  : 0
+            : counteringPredShield
+              ? role === 'flanker'
+                ? side * 3.2
+                : side * 1.9
+              : role === 'flanker'
+                ? side * 2.2
+                : role === 'interceptor'
+                  ? side * 1.2
+                  : 0;
           // Scale herding standoff with restraint: pinch prey toward predators while protecting scarce prey
           const herdStandOff =
             role === 'pressure_runner'
@@ -1337,7 +1380,7 @@ export class BattleSimulation {
             const gdx = goalX - npSnap.x;
             const gdz = goalZ - npSnap.z;
             const gd = Math.hypot(gdx, gdz);
-            const minSafePredClearance = 8.4;
+            const minSafePredClearance = counteringPreyShield || counteringPredShield ? 9.1 : 8.4;
             if (gd < minSafePredClearance && gd > 0.01) {
               goalX = npSnap.x + (gdx / gd) * minSafePredClearance;
               goalZ = npSnap.z + (gdz / gd) * minSafePredClearance;
@@ -1934,6 +1977,7 @@ export class BattleSimulation {
         distPreyToPred: distPP,
       };
     }
+    const refEventsBefore = this.activePlayTracker.refereeEvents.length;
     this.activePlayTracker.observeTick(
       this.clock,
       dt,
@@ -1942,6 +1986,9 @@ export class BattleSimulation {
       postMoveSnap,
       monitorContexts,
     );
+    const newRefereeEvents = this.activePlayTracker.refereeEvents
+      .slice(refEventsBefore)
+      .map((e) => ({ ...e }));
 
     // 2. TWO-STAGE SIMULTANEOUS COLLISION RESOLUTION (cyclic RPS unchanged)
     const newEliminations = this.resolveCollisionsTwoStage(
@@ -1979,6 +2026,7 @@ export class BattleSimulation {
     return {
       newEliminations,
       newStrategicEvents,
+      newRefereeEvents,
       finished: this.finished,
       isDraw: this.isDraw,
       drawReason: this.drawReason,
@@ -2576,6 +2624,7 @@ export function runHeadlessMatch(
   coaches: Record<FactionId, CoachState>,
   seed?: number,
   standings?: Record<FactionId, FactionStanding>,
+  overtimeStartSec: number = OVERTIME_START_SEC,
 ): { sim: BattleSimulation; archive: MatchArchiveRecord } {
   const sim = new BattleSimulation(
     matchId,
@@ -2586,6 +2635,7 @@ export function runHeadlessMatch(
     coaches,
     seed,
     standings,
+    overtimeStartSec,
   );
   while (!sim.finished) {
     sim.stepFixed();
