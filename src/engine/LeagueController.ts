@@ -1,25 +1,34 @@
 import {
+  AftershowDebateCard,
   AthleteProfile,
   BroadcastConfig,
   BroadcastHighlight,
   BroadcastPhase,
   BroadcastSegment,
+  BroadcastSpeakerId,
   CoachState,
   CommentaryLine,
   CommentatorId,
   CommentatorMemory,
+  CrowdDisturbanceEvent,
   EliminationEvent,
   FactionId,
   FactionStanding,
   FanEvent,
   FantasyRosterState,
   LeaguePersistentState,
+  LegendsProfileFeature,
   LiveMatchSnapshot,
   MatchArchiveRecord,
+  MikeCheckInterviewState,
   OfflineCatchupReport,
+  PersistentFan,
+  PunditId,
   RefereeDisplayState,
   RefereeEvent,
   RefereeSignalType,
+  RpsnProgrammeId,
+  SchedulePresetId,
   SocialPost,
   StrategicEvent,
   SystemDiagnosticsSnapshot,
@@ -27,12 +36,35 @@ import {
 import { StadiumAudioEngine } from './audio/stadiumAudio';
 import { FanEventManager } from './broadcast/fanEventManager';
 import { broadcastHealthMonitor } from './broadcast/healthMonitor';
+import {
+  ensurePersistentFans,
+  updatePersistentFansAfterMatch,
+} from './broadcast/persistentFans';
+import {
+  getActiveSeasonTargets,
+  getProgrammeForSegment,
+  resolveSeasonTargetsForNewSeason,
+} from './broadcast/programmeDirector';
+import {
+  ensureIndividualMemories,
+  generateAftershowDebate,
+  generateLegendsFeature,
+  generateMikeCheckInterview,
+  generatePreMatchPredictions,
+  generateSportsCenterLines,
+  recordCompletedMatchInVoiceMemories,
+  recordFanIncidentInVoiceMemories,
+  retrieveVerifiedMemorySnippet,
+} from './broadcast/punditEngine';
 import { ProceduralCommentaryProvider } from './commentary/proceduralProvider';
 import { SpeechManager, SpeechManagerOptions } from './commentary/speechManager';
 import { CommentaryContext, ICommentaryProvider } from './commentary/types';
 import { leagueDB } from './persistence/db';
+import { CURRENT_VENUE_NAME } from './simulation/arenaGeometry';
 import {
   BattleSimulation,
+  CURRENT_RULESET_VERSION,
+  OVERTIME_START_SEC,
   runHeadlessMatch,
   SIM_FIXED_DT,
 } from './simulation/battleSim';
@@ -56,7 +88,6 @@ import {
   FACTION_LIST,
   FACTIONS,
   MATCHES_PER_WEEK,
-  WEEKS_PER_SEASON,
 } from './simulation/leagueData';
 
 /**
@@ -112,6 +143,7 @@ export interface LeagueUIState {
   matches: MatchArchiveRecord[];
   memory: CommentatorMemory;
   fantasy: FantasyRosterState;
+  persistentFans: PersistentFan[];
   snapshot: LiveMatchSnapshot;
   simSpeed: number;
   paused: boolean;
@@ -135,13 +167,19 @@ const BROADCAST_DURATIONS: Record<
   Exclude<BroadcastSegment, 'live_match' | 'post_match_discussion'>,
   number
 > = {
+  sportscenter_desk: 7.5,
   pre_match_analysis: 6.0,
   team_introductions: 5.0,
   referee_review: 4.5,
   match_highlights: 6.0,
+  from_the_stands_feature: 11.0,
+  the_final_cut_debate: 13.0,
+  rpsn_legends_feature: 9.0,
   league_standings: 6.0,
   historical_statistics: 6.0,
   next_fixture_preview: 5.0,
+  intermission_slate: 15.0,
+  maintenance_slate: 15.0,
 };
 
 export const DEFAULT_BROADCAST_CONFIG: BroadcastConfig = {
@@ -150,6 +188,17 @@ export const DEFAULT_BROADCAST_CONFIG: BroadcastConfig = {
   creatorSupportUrl: '',
   creatorSupportLabel: 'Support RPSN Broadcast',
   diagnosticsEnabled: false,
+  schedulePreset: 'development',
+  commentaryVolume: 0.92,
+  crowdVolume: 0.85,
+  broadcastQuality: 'high',
+  operationMode: 'normal',
+  maintenanceMessage: 'Scheduled RPSN Broadcast Maintenance — Returning Shortly',
+  externalStreamConfirmed: false,
+  experimentalCompetitiveSuspensionEnabled: false,
+  reliabilityTestMode: false,
+  reducedMotion: false,
+  reducedEffects: false,
 };
 
 function cloneStandings(
@@ -210,18 +259,37 @@ function createInitialRefereeState(): RefereeDisplayState {
   };
 }
 
+function createInactiveMikeCheckState(): MikeCheckInterviewState {
+  return {
+    active: false,
+    animation: 'hidden',
+    subjectType: 'fan',
+    subjectId: null,
+    subjectName: '',
+    subjectRole: '',
+    subjectFaction: null,
+    question: '',
+    answer: '',
+    stage: 'question',
+    startedAt: 0,
+    durationSec: 0,
+  };
+}
+
 export class LeagueController {
   private leagueState: LeaguePersistentState;
   private athletes: AthleteProfile[];
   private matches: MatchArchiveRecord[] = [];
   private memory: CommentatorMemory;
   private fantasy: FantasyRosterState;
+  private persistentFans: PersistentFan[];
 
   private sim: BattleSimulation;
   private simAccumulator = 0;
   private phase: BroadcastPhase = 'pre_match';
   private phaseCountdown = PRE_MATCH_SECONDS;
   private broadcastSegment: BroadcastSegment = 'pre_match_analysis';
+  private activeProgramme: RpsnProgrammeId = 'matchday';
   private segmentCountdown = PRE_MATCH_SECONDS;
   private broadcastConfig: BroadcastConfig;
 
@@ -237,7 +305,7 @@ export class LeagueController {
   private audioEngine = new StadiumAudioEngine();
   private fanEventManager = new FanEventManager();
 
-  // The Hand Referee presentation state (observation-only)
+  // The Hand Referee & Living Broadcast presentation state
   private refereeState: RefereeDisplayState = createInitialRefereeState();
   private refereeSignalHoldSec = 0;
   private overtimeAnnounced = false;
@@ -246,6 +314,11 @@ export class LeagueController {
   private pendingPostMatchArchive: MatchArchiveRecord | null = null;
   private matchHighlights: BroadcastHighlight[] = [];
   private activeFanEvent: FanEvent | null = null;
+  private activeDisturbance: CrowdDisturbanceEvent | null = null;
+  private mikeCheck: MikeCheckInterviewState = createInactiveMikeCheckState();
+  private aftershowDebate: AftershowDebateCard | null = null;
+  private legendsFeature: LegendsProfileFeature | null = null;
+  private currentMatchPredictions: Record<CommentatorId | PunditId, FactionId> | null = null;
 
   // Watchdog telemetry for continuous 24/7 operation
   private lastObservedSimTick = 0;
@@ -254,6 +327,7 @@ export class LeagueController {
 
   private currentCommentaryMatchId = '';
   private activeSpeaker: CommentatorId | null = null;
+  private activeVoiceId: BroadcastSpeakerId | null = null;
   private activeLine: CommentaryLine | null = null;
   private commentaryFeed: CommentaryLine[] = [];
   private postMatchPanelLines: CommentaryLine[] = [];
@@ -285,11 +359,23 @@ export class LeagueController {
       ...initialBroadcastConfig,
     };
     broadcastHealthMonitor.setTargetFps(this.broadcastConfig.targetFps);
+    broadcastHealthMonitor.setExternalStreamConfirmed(
+      this.broadcastConfig.externalStreamConfirmed,
+    );
+    broadcastHealthMonitor.setReliabilityTestMode(
+      this.broadcastConfig.reliabilityTestMode,
+    );
+    this.audioEngine.setCrowdVolume(this.broadcastConfig.crowdVolume);
+    this.fanEventManager.setExperimentalSuspensionEnabled(
+      this.broadcastConfig.experimentalCompetitiveSuspensionEnabled,
+    );
 
     this.athletes = createInitialAthletes();
     this.leagueState = createInitialLeagueState();
     this.memory = createInitialCommentatorMemory();
+    ensureIndividualMemories(this.memory);
     this.fantasy = createInitialFantasyState(this.athletes);
+    this.persistentFans = ensurePersistentFans(null, this.athletes);
 
     this.speechManager = new SpeechManager(
       {
@@ -299,6 +385,7 @@ export class LeagueController {
           }
           broadcastHealthMonitor.markCommentaryHealthy();
           this.activeSpeaker = speaker;
+          this.activeVoiceId = line.voiceId ?? speaker;
           this.activeLine = line;
           if (this.commentaryFeed[0]?.id !== line.id) {
             this.commentaryFeed = [line, ...this.commentaryFeed].slice(0, 40);
@@ -318,6 +405,7 @@ export class LeagueController {
             return;
           }
           this.activeSpeaker = null;
+          this.activeVoiceId = null;
           if (
             this.phase === 'post_match' &&
             this.postMatchFinalLineId !== null &&
@@ -329,9 +417,13 @@ export class LeagueController {
           }
           this.notify();
         },
+        onFailure: (reason) => {
+          broadcastHealthMonitor.recordSpeechQueueFailure(reason);
+        },
       },
       speechOptions,
     );
+    this.speechManager.setVolume(this.broadcastConfig.commentaryVolume);
 
     this.sim = this.createSimulationForCurrentSlot();
     this.currentCommentaryMatchId = this.sim.matchId;
@@ -339,6 +431,10 @@ export class LeagueController {
 
   public getSpeechManager(): SpeechManager {
     return this.speechManager;
+  }
+
+  public getPersistentFans(): PersistentFan[] {
+    return this.persistentFans;
   }
 
   public setCommentaryProvider(provider: ICommentaryProvider): void {
@@ -349,7 +445,22 @@ export class LeagueController {
     return { ...this.broadcastConfig };
   }
 
+  /**
+   * Updates the TV schedule preset for future seasons.
+   * Strictly preserves the length of the currently active season.
+   */
+  public setSchedulePreset(preset: SchedulePresetId): void {
+    this.broadcastConfig = {
+      ...this.broadcastConfig,
+      schedulePreset: preset,
+    };
+    this.leagueState.schedulePreset = preset;
+    this.persistState([]);
+    this.notify();
+  }
+
   public updateBroadcastConfig(patch: Partial<BroadcastConfig>): void {
+    const prevMode = this.broadcastConfig.operationMode;
     this.broadcastConfig = {
       ...this.broadcastConfig,
       ...patch,
@@ -357,10 +468,80 @@ export class LeagueController {
     if (patch.targetFps !== undefined) {
       broadcastHealthMonitor.setTargetFps(patch.targetFps);
     }
+    if (patch.commentaryVolume !== undefined) {
+      this.speechManager.setVolume(patch.commentaryVolume);
+    }
+    if (patch.crowdVolume !== undefined) {
+      this.audioEngine.setCrowdVolume(patch.crowdVolume);
+    }
+    if (patch.schedulePreset !== undefined) {
+      // Never mutate currentSeasonMatchesTarget/currentSeasonWeeksTarget of active season
+      this.leagueState.schedulePreset = patch.schedulePreset;
+      this.persistState([]);
+    }
+    if (patch.externalStreamConfirmed !== undefined) {
+      broadcastHealthMonitor.setExternalStreamConfirmed(patch.externalStreamConfirmed);
+    }
+    if (patch.experimentalCompetitiveSuspensionEnabled !== undefined) {
+      this.fanEventManager.setExperimentalSuspensionEnabled(
+        patch.experimentalCompetitiveSuspensionEnabled,
+      );
+    }
+    if (patch.reliabilityTestMode !== undefined) {
+      broadcastHealthMonitor.setReliabilityTestMode(patch.reliabilityTestMode);
+    }
+    if (
+      patch.operationMode !== undefined &&
+      patch.operationMode !== prevMode
+    ) {
+      if (patch.operationMode === 'intermission') {
+        this.setBroadcastSegment('intermission_slate');
+      } else if (patch.operationMode === 'maintenance') {
+        this.setBroadcastSegment('maintenance_slate');
+      } else if (
+        this.broadcastSegment === 'intermission_slate' ||
+        this.broadcastSegment === 'maintenance_slate'
+      ) {
+        this.startNewPreMatch();
+      }
+    }
     if (this.broadcastConfig.broadcastMode && this.catchupReport) {
       this.catchupReport = null;
     }
     this.notify();
+  }
+
+  public triggerEmergencyRecovery(): void {
+    this.speechManager.resetSession();
+    this.activeSpeaker = null;
+    this.activeVoiceId = null;
+    this.activeLine = null;
+    this.fanEventManager.clear();
+    this.activeFanEvent = null;
+    this.activeDisturbance = null;
+    this.mikeCheck = createInactiveMikeCheckState();
+    this.paused = false;
+    this.broadcastConfig = {
+      ...this.broadcastConfig,
+      operationMode: 'normal',
+    };
+    broadcastHealthMonitor.recordUnexpectedReset(
+      'Operator triggered emergency broadcast recovery; reset live pipeline without losing persisted league records.',
+    );
+    this.startNewPreMatch();
+    this.notify();
+  }
+
+  public async exportLeagueRecordsJSON(): Promise<string> {
+    await leagueDB.saveBundle(
+      this.leagueState,
+      this.athletes,
+      this.memory,
+      this.fantasy,
+      [],
+      this.persistentFans,
+    );
+    return leagueDB.exportLeagueRecordsJSON();
   }
 
   public getDiagnostics(): SystemDiagnosticsSnapshot {
@@ -371,6 +552,9 @@ export class LeagueController {
         dbStatus.lastSuccessfulSaveAt,
         dbStatus.backend,
         null,
+        dbStatus.saveFailures,
+        this.matches.length,
+        dbStatus.estimatedDbSizeKB,
       );
     }
     return broadcastHealthMonitor.getSnapshot(
@@ -386,15 +570,35 @@ export class LeagueController {
     };
   }
 
+  private setBroadcastSegment(segment: BroadcastSegment): void {
+    const prevProg = this.activeProgramme;
+    this.broadcastSegment = segment;
+    const nextProg = getProgrammeForSegment(segment);
+    this.activeProgramme = nextProg;
+    if (this.broadcastConfig.broadcastMode && nextProg !== prevProg) {
+      this.audioEngine.playProgrammeSting(nextProg);
+    }
+  }
+
   public getSnapshot(): LiveMatchSnapshot {
+    const targets = getActiveSeasonTargets(this.leagueState);
     return {
       matchId: this.sim.matchId,
       seed: this.sim.seed,
       arenaVersion: this.sim.arenaVersion,
+      venueName: CURRENT_VENUE_NAME,
+      rulesetVersion: CURRENT_RULESET_VERSION,
+      regulationSeconds: OVERTIME_START_SEC,
       season: this.leagueState.season,
       week: this.leagueState.week,
       matchInWeek: this.leagueState.matchInWeek,
+      seasonMatchesTarget: targets.matchesTarget,
+      seasonWeeksTarget: targets.weeksTarget,
+      schedulePreset: this.broadcastConfig.schedulePreset,
+      operationMode: this.broadcastConfig.operationMode,
+      maintenanceMessage: this.broadcastConfig.maintenanceMessage,
       phase: this.phase,
+      activeProgramme: this.activeProgramme,
       phaseCountdown: Math.max(0, this.phaseCountdown),
       broadcastSegment: this.broadcastSegment,
       segmentCountdown: Math.max(0, this.segmentCountdown),
@@ -412,11 +616,16 @@ export class LeagueController {
       recentRefereeEvents: this.recentRefereeEvents,
       refereeState: { ...this.refereeState },
       activeFanEvent: this.activeFanEvent ? { ...this.activeFanEvent } : null,
+      activeDisturbance: this.activeDisturbance ? { ...this.activeDisturbance } : null,
+      mikeCheck: { ...this.mikeCheck },
+      aftershowDebate: this.aftershowDebate,
+      legendsFeature: this.legendsFeature,
       matchHighlights: this.matchHighlights,
       lastWinner: this.lastWinner,
       lastMatchWasDraw: this.lastMatchWasDraw,
       lastArchive: this.lastArchive,
       activeSpeaker: this.activeSpeaker,
+      activeVoiceId: this.activeVoiceId,
       activeLine: this.activeLine,
       commentaryFeed: this.commentaryFeed,
       postMatchPanelLines: this.postMatchPanelLines,
@@ -427,6 +636,7 @@ export class LeagueController {
         this.leagueState.week,
         this.leagueState.matchInWeek,
         5,
+        targets.weeksTarget,
       ),
     };
   }
@@ -439,6 +649,7 @@ export class LeagueController {
       matches: this.matches,
       memory: this.memory,
       fantasy: this.fantasy,
+      persistentFans: this.persistentFans,
       snapshot: this.getSnapshot(),
       simSpeed: this.simSpeed,
       paused: this.paused,
@@ -543,6 +754,7 @@ export class LeagueController {
         this.memory,
         this.fantasy,
         newMatches,
+        this.persistentFans,
       )
       .then((ok) => {
         const st = leagueDB.getStatus();
@@ -551,11 +763,23 @@ export class LeagueController {
           st.lastSuccessfulSaveAt,
           st.backend,
           st.lastError,
+          st.saveFailures,
+          this.matches.length,
+          st.estimatedDbSizeKB,
         );
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : 'Persistence save rejected';
-        broadcastHealthMonitor.updatePersistenceStatus(false, null, 'memory', msg);
+        const st = leagueDB.getStatus();
+        broadcastHealthMonitor.updatePersistenceStatus(
+          false,
+          null,
+          'memory',
+          msg,
+          st.saveFailures + 1,
+          this.matches.length,
+          st.estimatedDbSizeKB,
+        );
       });
   }
 
@@ -566,7 +790,13 @@ export class LeagueController {
       this.athletes = persisted.athletes;
       this.matches = persisted.matches;
       this.memory = persisted.commentatorMemory;
+      ensureIndividualMemories(this.memory);
       this.fantasy = persisted.fantasyState;
+      this.persistentFans = ensurePersistentFans(persisted.persistentFans, this.athletes);
+
+      if (this.leagueState.schedulePreset) {
+        this.broadcastConfig.schedulePreset = this.leagueState.schedulePreset;
+      }
 
       this.finalizedMatchIds.clear();
       for (const m of this.matches) {
@@ -603,6 +833,7 @@ export class LeagueController {
         this.memory,
         this.fantasy,
         [],
+        this.persistentFans,
       );
       const st = leagueDB.getStatus();
       broadcastHealthMonitor.updatePersistenceStatus(
@@ -610,6 +841,9 @@ export class LeagueController {
         st.lastSuccessfulSaveAt,
         st.backend,
         st.lastError,
+        st.saveFailures,
+        this.matches.length,
+        st.estimatedDbSizeKB,
       );
     }
 
@@ -707,6 +941,7 @@ export class LeagueController {
       this.memory,
       this.fantasy,
       createdRecords,
+      this.persistentFans,
     );
     const st = leagueDB.getStatus();
     broadcastHealthMonitor.updatePersistenceStatus(
@@ -714,6 +949,9 @@ export class LeagueController {
       st.lastSuccessfulSaveAt,
       st.backend,
       st.lastError,
+      st.saveFailures,
+      this.matches.length,
+      st.estimatedDbSizeKB,
     );
 
     return {
@@ -743,9 +981,14 @@ export class LeagueController {
     // Strictly terminate and invalidate any commentary/timers from the prior match
     this.speechManager.resetSession();
     this.activeSpeaker = null;
+    this.activeVoiceId = null;
     this.activeLine = null;
     this.fanEventManager.clear();
     this.activeFanEvent = null;
+    this.activeDisturbance = null;
+    this.mikeCheck = createInactiveMikeCheckState();
+    this.aftershowDebate = null;
+    this.legendsFeature = null;
 
     this.sim = this.createSimulationForCurrentSlot();
     this.currentCommentaryMatchId = this.sim.matchId;
@@ -756,13 +999,31 @@ export class LeagueController {
     this.simStallWatchSec = 0;
     this.lastEliminationWallTime = Date.now();
 
+    // Generate honest pre-match winner predictions for all 6 persistent voices
+    this.currentMatchPredictions = generatePreMatchPredictions(
+      this.leagueState.standings,
+      this.leagueState.coaches,
+      this.sim.seed,
+    );
+
     this.phase = 'pre_match';
-    this.broadcastSegment = 'pre_match_analysis';
-    const preDur = this.broadcastConfig.broadcastMode
-      ? BROADCAST_DURATIONS.pre_match_analysis
-      : PRE_MATCH_SECONDS;
-    this.phaseCountdown = preDur;
-    this.segmentCountdown = preDur;
+    if (this.broadcastConfig.operationMode === 'intermission') {
+      this.setBroadcastSegment('intermission_slate');
+      this.segmentCountdown = BROADCAST_DURATIONS.intermission_slate;
+      this.phaseCountdown = this.segmentCountdown;
+    } else if (this.broadcastConfig.operationMode === 'maintenance') {
+      this.setBroadcastSegment('maintenance_slate');
+      this.segmentCountdown = BROADCAST_DURATIONS.maintenance_slate;
+      this.phaseCountdown = this.segmentCountdown;
+    } else if (this.broadcastConfig.broadcastMode) {
+      this.setBroadcastSegment('sportscenter_desk');
+      this.segmentCountdown = BROADCAST_DURATIONS.sportscenter_desk;
+      this.phaseCountdown = this.segmentCountdown;
+    } else {
+      this.setBroadcastSegment('pre_match_analysis');
+      this.segmentCountdown = PRE_MATCH_SECONDS;
+      this.phaseCountdown = PRE_MATCH_SECONDS;
+    }
 
     this.recentElims = [];
     this.recentStrategicEvents = [];
@@ -785,40 +1046,62 @@ export class LeagueController {
     this.setRefereeSignal(
       'play_on',
       'THE HAND · PRE-MATCH CHECK',
-      `Officiating S${this.leagueState.season} W${this.leagueState.week} Match ${this.leagueState.matchInWeek} (Observation-only Active Play Monitor).`,
+      `Officiating S${this.leagueState.season} W${this.leagueState.week} Match ${this.leagueState.matchInWeek} (Rules v1.1 · 42s Regulation).`,
       null,
       0,
       undefined,
       { triggered: false, summary: null },
     );
 
-    const ctx = this.getCommentaryContext();
-    const introLines = this.safeRunCommentary(
-      'pre_match_intro',
-      () =>
-        this.commentaryProvider
-          .generatePreMatchIntro(ctx)
-          .map((line) => ({ ...line, matchId: this.currentCommentaryMatchId })),
-      [],
-    );
-    if (introLines.length > 0) {
-      this.safeRunCommentary(
-        'pre_match_enqueue',
-        () =>
-          this.speechManager.enqueueSequence(introLines, {
-            interrupt: true,
-            guaranteed: false,
-          }),
-        undefined,
+    if (this.broadcastConfig.operationMode === 'normal') {
+      const ctx = this.getCommentaryContext();
+      if (this.broadcastConfig.broadcastMode && this.broadcastSegment === 'sportscenter_desk') {
+        const scLines = generateSportsCenterLines(
+          this.leagueState.season,
+          this.leagueState.week,
+          this.leagueState.matchInWeek,
+          this.leagueState.standings,
+          this.memory,
+          this.matches.slice(0, 8),
+        ).map((line) => ({ ...line, matchId: this.currentCommentaryMatchId }));
+        this.safeRunCommentary(
+          'sportscenter_enqueue',
+          () =>
+            this.speechManager.enqueueSequence(scLines, {
+              interrupt: true,
+              guaranteed: false,
+            }),
+          undefined,
+        );
+      } else {
+        const introLines = this.safeRunCommentary(
+          'pre_match_intro',
+          () =>
+            this.commentaryProvider
+              .generatePreMatchIntro(ctx)
+              .map((line) => ({ ...line, matchId: this.currentCommentaryMatchId })),
+          [],
+        );
+        if (introLines.length > 0) {
+          this.safeRunCommentary(
+            'pre_match_enqueue',
+            () =>
+              this.speechManager.enqueueSequence(introLines, {
+                interrupt: true,
+                guaranteed: false,
+              }),
+            undefined,
+          );
+        }
+      }
+      this.pushSocial(
+        this.safeRunCommentary(
+          'pre_match_social',
+          () => this.commentaryProvider.generateSocialBurst({ type: 'pre_match' }, ctx),
+          [],
+        ),
       );
     }
-    this.pushSocial(
-      this.safeRunCommentary(
-        'pre_match_social',
-        () => this.commentaryProvider.generateSocialBurst({ type: 'pre_match' }, ctx),
-        [],
-      ),
-    );
     this.notify();
   }
 
@@ -843,7 +1126,8 @@ export class LeagueController {
   private beginLiveMatch(): void {
     this.simAccumulator = 0;
     this.phase = 'live_match';
-    this.broadcastSegment = 'live_match';
+    this.setBroadcastSegment('live_match');
+    this.mikeCheck = createInactiveMikeCheckState();
     this.phaseCountdown = 0;
     this.segmentCountdown = 0;
     this.lastObservedSimTick = this.sim.tickCount;
@@ -852,7 +1136,7 @@ export class LeagueController {
     this.setRefereeSignal(
       'kickoff',
       'KICK-OFF · PLAY ON',
-      'The Hand signals live three-way combat across the Hex Arena.',
+      'The Hand signals live three-way combat under Official Rules v1.1 (42s Regulation).',
       null,
       3.0,
       'kickoff',
@@ -861,14 +1145,19 @@ export class LeagueController {
   }
 
   private enterPostMatchSegment(segment: BroadcastSegment): void {
-    this.broadcastSegment = segment;
+    this.setBroadcastSegment(segment);
+    if (segment !== 'from_the_stands_feature') {
+      this.mikeCheck = createInactiveMikeCheckState();
+    }
+
     if (segment === 'referee_review') {
       this.segmentCountdown = BROADCAST_DURATIONS.referee_review;
       this.phaseCountdown = this.segmentCountdown;
       this.setRefereeSignal(
         'var_review',
         'OFFICIAL VAR REVIEW',
-        this.refereeState.varSummary ?? 'The Hand verifies simultaneous collisions and interaction chains.',
+        this.refereeState.varSummary ??
+          'The Hand verifies simultaneous collisions and interaction chains.',
         null,
         BROADCAST_DURATIONS.referee_review,
         'var',
@@ -883,8 +1172,81 @@ export class LeagueController {
         this.lastWinner,
         0,
       );
+    } else if (segment === 'from_the_stands_feature') {
+      this.segmentCountdown = BROADCAST_DURATIONS.from_the_stands_feature;
+      this.phaseCountdown = this.segmentCountdown;
+      const arch = this.pendingPostMatchArchive ?? this.lastArchive;
+      const seed = (arch?.seed ?? this.sim.seed) + this.leagueState.totalMatchesCompleted * 31;
+      const { interview, lines } = generateMikeCheckInterview(
+        seed,
+        this.currentCommentaryMatchId,
+        arch?.season ?? this.leagueState.season,
+        arch?.week ?? this.leagueState.week,
+        this.persistentFans,
+        this.leagueState.coaches,
+        this.athletes,
+        this.matches.slice(0, 8),
+      );
+      this.mikeCheck = interview;
+      // Feature a cosmetic Kiss Cam / Fan Cam card alongside Mike Check
+      this.activeFanEvent = this.fanEventManager.triggerFeatureEvent(
+        Date.now(),
+        {
+          segment: 'from_the_stands_feature',
+          matchClock: this.sim.clock,
+          overtimeActive: false,
+          aliveCounts: this.sim.getAliveCounts(),
+          recentEliminationAgeSec: 10,
+          refereeActive: false,
+          crowdHype: 72,
+          leaderFaction: this.getStandingsLeader(),
+          fans: this.persistentFans,
+          matchId: this.currentCommentaryMatchId,
+        },
+        seed % 2 === 0 ? 'kiss_cam' : undefined,
+      );
+      if (lines.length > 0) {
+        this.safeRunCommentary(
+          'mike_check_enqueue',
+          () => this.speechManager.enqueueSequence(lines, { interrupt: true }),
+          undefined,
+        );
+      }
+      this.persistState([]);
     } else if (segment === 'post_match_discussion') {
       this.beginPostMatchDiscussionPlayback();
+    } else if (segment === 'the_final_cut_debate') {
+      this.segmentCountdown = BROADCAST_DURATIONS.the_final_cut_debate;
+      this.phaseCountdown = this.segmentCountdown;
+      const arch = this.pendingPostMatchArchive ?? this.lastArchive;
+      if (arch) {
+        const debate = generateAftershowDebate(
+          arch,
+          this.pendingPostMatchContext?.coaches ?? this.leagueState.coaches,
+          this.memory,
+        );
+        this.aftershowDebate = debate.card;
+        this.safeRunCommentary(
+          'final_cut_enqueue',
+          () => this.speechManager.enqueueSequence(debate.lines, { interrupt: true }),
+          undefined,
+        );
+      }
+    } else if (segment === 'rpsn_legends_feature') {
+      this.segmentCountdown = BROADCAST_DURATIONS.rpsn_legends_feature;
+      this.phaseCountdown = this.segmentCountdown;
+      const seed = this.sim.seed + this.leagueState.totalMatchesCompleted * 47;
+      const leg = generateLegendsFeature(this.athletes, this.memory, seed);
+      this.legendsFeature = leg.feature;
+      const tagged = leg.lines.map((l) => ({
+        ...l,
+        matchId: this.currentCommentaryMatchId,
+      }));
+      this.safeRunCommentary(
+        'legends_enqueue',
+        () => this.speechManager.enqueueSequence(tagged, { interrupt: true }),
+        undefined,
+      );
     } else if (segment === 'league_standings') {
       this.segmentCountdown = BROADCAST_DURATIONS.league_standings;
       this.phaseCountdown = this.segmentCountdown;
@@ -899,7 +1261,7 @@ export class LeagueController {
   }
 
   private beginPostMatchDiscussionPlayback(): void {
-    this.broadcastSegment = 'post_match_discussion';
+    this.setBroadcastSegment('post_match_discussion');
     this.postMatchElapsed = 0;
     const script = this.pendingPostMatchScript;
     this.postMatchFinalLineId = script[script.length - 1]?.id ?? null;
@@ -923,7 +1285,7 @@ export class LeagueController {
 
   private advancePostMatchBroadcastSegment(): void {
     if (!this.broadcastConfig.broadcastMode) {
-      // Standard interactive mode keeps compact post-match flow
+      // Standard interactive mode keeps compact post-match flow (preserves Commentary Tests 1-5)
       if (this.broadcastSegment === 'referee_review') {
         this.enterPostMatchSegment('post_match_discussion');
       } else {
@@ -932,15 +1294,24 @@ export class LeagueController {
       return;
     }
 
-    // Full 9-segment autonomous RPSN broadcast progression
+    // Full 5-programme RPSN Television Network progression
     switch (this.broadcastSegment) {
       case 'referee_review':
         this.enterPostMatchSegment('match_highlights');
         break;
       case 'match_highlights':
+        this.enterPostMatchSegment('from_the_stands_feature');
+        break;
+      case 'from_the_stands_feature':
         this.enterPostMatchSegment('post_match_discussion');
         break;
       case 'post_match_discussion':
+        this.enterPostMatchSegment('the_final_cut_debate');
+        break;
+      case 'the_final_cut_debate':
+        this.enterPostMatchSegment('rpsn_legends_feature');
+        break;
+      case 'rpsn_legends_feature':
         this.enterPostMatchSegment('league_standings');
         break;
       case 'league_standings':
@@ -996,15 +1367,72 @@ export class LeagueController {
       }
     }
 
+    if (
+      this.broadcastConfig.operationMode === 'intermission' ||
+      this.broadcastConfig.operationMode === 'maintenance'
+    ) {
+      broadcastHealthMonitor.recordPresentationTime(clampedDt);
+      this.uiNotifyAccum += clampedDt;
+      if (this.uiNotifyAccum >= 0.25) {
+        this.uiNotifyAccum = 0;
+        this.notify();
+      }
+      return;
+    }
+
+    // Animate Mike Check interview stage transitions (question -> answer -> wrap)
+    if (this.mikeCheck.active && this.mikeCheck.durationSec > 0) {
+      const mikeElapsed = (Date.now() - this.mikeCheck.startedAt) / 1000;
+      if (mikeElapsed > this.mikeCheck.durationSec - 1.8) {
+        this.mikeCheck.stage = 'wrap';
+        this.mikeCheck.animation = 'signoff';
+      } else if (mikeElapsed > 3.6) {
+        this.mikeCheck.stage = 'answer';
+        this.mikeCheck.animation = 'interviewing';
+      } else {
+        this.mikeCheck.stage = 'question';
+        this.mikeCheck.animation = 'interviewing';
+      }
+    }
+
     if (this.phase === 'pre_match') {
+      broadcastHealthMonitor.recordPresentationTime(clampedDt);
       this.segmentCountdown -= clampedDt;
       this.phaseCountdown = Math.max(0, this.segmentCountdown);
       if (this.segmentCountdown <= 0) {
         if (
           this.broadcastConfig.broadcastMode &&
+          this.broadcastSegment === 'sportscenter_desk'
+        ) {
+          this.setBroadcastSegment('pre_match_analysis');
+          this.segmentCountdown = BROADCAST_DURATIONS.pre_match_analysis;
+          this.phaseCountdown = this.segmentCountdown;
+          const ctx = this.getCommentaryContext();
+          const introLines = this.safeRunCommentary(
+            'pre_match_intro',
+            () =>
+              this.commentaryProvider
+                .generatePreMatchIntro(ctx)
+                .map((line) => ({ ...line, matchId: this.currentCommentaryMatchId })),
+            [],
+          );
+          if (introLines.length > 0) {
+            this.safeRunCommentary(
+              'pre_match_enqueue',
+              () =>
+                this.speechManager.enqueueSequence(introLines, {
+                  interrupt: true,
+                  guaranteed: false,
+                }),
+              undefined,
+            );
+          }
+          this.notify();
+        } else if (
+          this.broadcastConfig.broadcastMode &&
           this.broadcastSegment === 'pre_match_analysis'
         ) {
-          this.broadcastSegment = 'team_introductions';
+          this.setBroadcastSegment('team_introductions');
           this.segmentCountdown = BROADCAST_DURATIONS.team_introductions;
           this.phaseCountdown = this.segmentCountdown;
           this.notify();
@@ -1013,50 +1441,57 @@ export class LeagueController {
         }
       }
     } else if (this.phase === 'live_match') {
-      this.simAccumulator += clampedDt * this.simSpeed;
+      // Experimental competitive suspension flag (strictly OFF by default; zero impact when disabled)
+      const suspendedByExperimentalDisturbance = Boolean(
+        this.activeDisturbance?.competitiveSuspensionActive,
+      );
 
-      let steps = 0;
-      while (
-        this.simAccumulator >= SIM_FIXED_DT &&
-        !this.sim.finished &&
-        steps < MAX_FIXED_STEPS_PER_FRAME
-      ) {
-        this.simAccumulator -= SIM_FIXED_DT;
-        steps += 1;
-        const res = this.sim.stepFixed();
-        broadcastHealthMonitor.recordSimStep();
+      if (!suspendedByExperimentalDisturbance) {
+        this.simAccumulator += clampedDt * this.simSpeed;
 
-        if (!this.overtimeAnnounced && this.sim.overtimeActive) {
-          this.overtimeAnnounced = true;
-          this.setRefereeSignal(
-            'overtime',
-            'OVERTIME · ARENA COLLAPSE',
-            'The Hand initiates hexagonal perimeter contraction.',
-            null,
-            4.0,
-            'overtime',
-          );
-        }
+        let steps = 0;
+        while (
+          this.simAccumulator >= SIM_FIXED_DT &&
+          !this.sim.finished &&
+          steps < MAX_FIXED_STEPS_PER_FRAME
+        ) {
+          this.simAccumulator -= SIM_FIXED_DT;
+          steps += 1;
+          const res = this.sim.stepFixed();
+          broadcastHealthMonitor.recordSimStep(SIM_FIXED_DT);
 
-        if (res.newRefereeEvents.length > 0) {
-          this.handleLiveRefereeEvents(res.newRefereeEvents);
-        }
-        if (res.newEliminations.length > 0) {
-          this.lastEliminationWallTime = Date.now();
-          this.handleLiveEliminations(res.newEliminations);
-        }
-        if (res.newStrategicEvents.length > 0) {
-          this.handleLiveStrategicEvents(res.newStrategicEvents);
-        }
-        if (res.finished) {
-          this.simAccumulator = 0;
-          this.concludeLiveMatch();
-          break;
+          if (!this.overtimeAnnounced && this.sim.overtimeActive) {
+            this.overtimeAnnounced = true;
+            this.setRefereeSignal(
+              'overtime',
+              'OVERTIME · ARENA COLLAPSE',
+              'The Hand initiates hexagonal perimeter contraction (42s regulation expired).',
+              null,
+              4.0,
+              'overtime',
+            );
+          }
+
+          if (res.newRefereeEvents.length > 0) {
+            this.handleLiveRefereeEvents(res.newRefereeEvents);
+          }
+          if (res.newEliminations.length > 0) {
+            this.lastEliminationWallTime = Date.now();
+            this.handleLiveEliminations(res.newEliminations);
+          }
+          if (res.newStrategicEvents.length > 0) {
+            this.handleLiveStrategicEvents(res.newStrategicEvents);
+          }
+          if (res.finished) {
+            this.simAccumulator = 0;
+            this.concludeLiveMatch();
+            break;
+          }
         }
       }
 
       // Stalled-simulation watchdog (recovers automatically if accumulator/loop freezes for >6s)
-      if (this.phase === 'live_match') {
+      if (this.phase === 'live_match' && !suspendedByExperimentalDisturbance) {
         if (this.sim.tickCount === this.lastObservedSimTick) {
           this.simStallWatchSec += clampedDt;
           if (this.simStallWatchSec >= 6.0) {
@@ -1072,7 +1507,7 @@ export class LeagueController {
         }
       }
 
-      // Periodic mid-match color commentary
+      // Periodic mid-match color commentary (with verified memory retrieval)
       if (
         this.phase === 'live_match' &&
         this.sim.clock - this.lastColorCallTime >= 11
@@ -1081,13 +1516,27 @@ export class LeagueController {
         const ctx = this.getCommentaryContext();
         const line = this.safeRunCommentary(
           'mid_match_color',
-          () =>
-            this.commentaryProvider.generateMidMatchColor(
+          () => {
+            const base = this.commentaryProvider.generateMidMatchColor(
               this.sim.clock,
               this.sim.getAliveCounts(),
               this.sim.overtimeActive,
               ctx,
-            ),
+            );
+            if (!base) return null;
+            const snippet = retrieveVerifiedMemorySnippet(
+              this.memory,
+              base.speaker,
+              this.finalizedMatchIds,
+            );
+            if (snippet && Math.floor(this.sim.clock) % 2 === 0) {
+              return {
+                ...base,
+                text: `${base.text} By the way, ${snippet}.`,
+              };
+            }
+            return base;
+          },
           null,
         );
         if (line) this.pushCommentary(line);
@@ -1095,6 +1544,7 @@ export class LeagueController {
 
       this.audioEngine.updateCrowdHype(this.sim.crowdHype);
     } else if (this.phase === 'post_match') {
+      broadcastHealthMonitor.recordPresentationTime(clampedDt);
       if (this.broadcastSegment === 'post_match_discussion') {
         this.postMatchElapsed += clampedDt;
 
@@ -1130,13 +1580,13 @@ export class LeagueController {
       }
     }
 
-    // Cosmetic-only Living Crowd Fan Events (never touches BattleSimulation or PRNG)
+    // Cosmetic-only Living Crowd Fan Events & Rare Stylised Crowd Disturbances
     const nowMs = Date.now();
     const refBlocking =
       this.refereeState.signal === 'passivity_warning' ||
       this.refereeState.signal === 'engagement_order' ||
       this.refereeState.signal === 'var_review';
-    this.activeFanEvent = this.fanEventManager.tick(nowMs, {
+    const crowdTick = this.fanEventManager.tick(nowMs, {
       segment: this.broadcastSegment,
       matchClock: this.sim.clock,
       overtimeActive: this.sim.overtimeActive,
@@ -1145,7 +1595,21 @@ export class LeagueController {
       refereeActive: refBlocking,
       crowdHype: this.sim.crowdHype,
       leaderFaction: this.getStandingsLeader(),
+      fans: this.persistentFans,
+      matchId: this.sim.matchId,
     });
+    this.activeFanEvent = crowdTick.fanEvent;
+    this.activeDisturbance = crowdTick.disturbance;
+    if (crowdTick.newFanIncident) {
+      recordFanIncidentInVoiceMemories(
+        this.memory,
+        this.sim.matchId,
+        crowdTick.newFanIncident.fanId,
+        crowdTick.newFanIncident.fanName,
+        crowdTick.newFanIncident.eventType,
+        crowdTick.newFanIncident.summary,
+      );
+    }
 
     // Throttle React HUD notifications to ~12 Hz so UI stays razor-smooth without overhead
     this.uiNotifyAccum += clampedDt;
@@ -1747,6 +2211,13 @@ export class LeagueController {
       }
     }
 
+    // 3b. Update Individual Persistent Commentator & Pundit Memories strictly from real archive
+    recordCompletedMatchInVoiceMemories(
+      this.memory,
+      archive,
+      this.currentMatchPredictions,
+    );
+
     // Capture completed fixture standings & coach tactics BEFORE coach adaptation
     // and BEFORE advancing/resetting to the next season.
     const completedStandings = cloneStandings(st);
@@ -1762,21 +2233,25 @@ export class LeagueController {
       );
     }
 
-    // 5. Archive match & Advance Infinite Season Schedule
+    // 5. Archive match & Advance Infinite Season Schedule (preserving active season's locked length!)
     this.matches = [archive, ...this.matches].slice(0, 120);
     this.leagueState.totalMatchesCompleted += 1;
 
+    const activeTargets = getActiveSeasonTargets(this.leagueState);
     let seasonChamp: { season: number; champion: FactionId } | null = null;
     let seasonChampionDetail: {
       season: number;
       champion: FactionId;
       points: number;
     } | null = null;
+    let isSeasonRollover = false;
+
     this.leagueState.matchInWeek += 1;
     if (this.leagueState.matchInWeek > MATCHES_PER_WEEK) {
       this.leagueState.matchInWeek = 1;
       this.leagueState.week += 1;
-      if (this.leagueState.week > WEEKS_PER_SEASON) {
+      if (this.leagueState.week > activeTargets.weeksTarget) {
+        isSeasonRollover = true;
         // Crown Season Champion, record multi-season Coach Learning Snapshots, and launch next infinite season!
         const champ = [...FACTION_LIST].sort((a, b) => {
           if (st[b].points !== st[a].points) return st[b].points - st[a].points;
@@ -1800,7 +2275,7 @@ export class LeagueController {
             id: `ms_${archive.id}_champ`,
             timestamp: Date.now(),
             season: completedSeason,
-            week: WEEKS_PER_SEASON,
+            week: activeTargets.weeksTarget,
             category: 'season_champ' as const,
             summary: `${FACTIONS[champ].teamName} crowned Season ${completedSeason} Eternal Champions with ${champPts} points!`,
           },
@@ -1815,12 +2290,22 @@ export class LeagueController {
           );
         }
 
+        // Apply configured TV Schedule preset ONLY when launching the new season
+        const nextSeasonTargets = resolveSeasonTargetsForNewSeason(
+          this.broadcastConfig.schedulePreset,
+        );
         this.leagueState.season += 1;
         this.leagueState.week = 1;
+        this.leagueState.schedulePreset = this.broadcastConfig.schedulePreset;
+        this.leagueState.currentSeasonMatchesTarget = nextSeasonTargets.matchesTarget;
+        this.leagueState.currentSeasonWeeksTarget = nextSeasonTargets.weeksTarget;
         this.leagueState.standings = createInitialStandings();
         this.fantasy.seasonPoints = 0;
       }
     }
+
+    // 6. Update 180 Persistent Adult Fans (attendance, coach opinions, season rollovers)
+    updatePersistentFansAfterMatch(this.persistentFans, archive, isSeasonRollover);
 
     const completedFixture: CompletedFixtureSnapshot = {
       matchId: archive.id,
@@ -1920,12 +2405,19 @@ export class LeagueController {
     if (this.fastForwardInProgress) return;
     this.speechManager.resetSession();
     this.activeSpeaker = null;
+    this.activeVoiceId = null;
     this.activeLine = null;
     await leagueDB.resetAll();
     this.athletes = createInitialAthletes();
     this.leagueState = createInitialLeagueState();
+    const targets = resolveSeasonTargetsForNewSeason(this.broadcastConfig.schedulePreset);
+    this.leagueState.schedulePreset = this.broadcastConfig.schedulePreset;
+    this.leagueState.currentSeasonMatchesTarget = targets.matchesTarget;
+    this.leagueState.currentSeasonWeeksTarget = targets.weeksTarget;
     this.memory = createInitialCommentatorMemory();
+    ensureIndividualMemories(this.memory);
     this.fantasy = createInitialFantasyState(this.athletes);
+    this.persistentFans = ensurePersistentFans(null, this.athletes);
     this.matches = [];
     this.finalizedMatchIds.clear();
     this.currentMatchFinalized = false;
@@ -1939,12 +2431,16 @@ export class LeagueController {
     this.matchHighlights = [];
     this.socialPosts = [];
     this.catchupReport = null;
+    this.aftershowDebate = null;
+    this.legendsFeature = null;
+    this.mikeCheck = createInactiveMikeCheckState();
     await leagueDB.saveBundle(
       this.leagueState,
       this.athletes,
       this.memory,
       this.fantasy,
       [],
+      this.persistentFans,
     );
     this.startNewPreMatch();
     this.notify();

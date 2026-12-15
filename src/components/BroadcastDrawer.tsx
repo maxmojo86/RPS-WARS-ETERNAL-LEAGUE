@@ -875,11 +875,16 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                           <div className="px-3 pb-3 pt-1 border-t border-slate-800 space-y-2 text-xs">
                             <div className="flex items-center justify-between text-[11px] text-slate-400">
                               <span>
-                                Arena:{' '}
+                                Venue:{' '}
                                 <span className="text-slate-200 font-medium">
+                                  {m.venueName ?? 'The Eternal Colosseum'}
+                                </span>{' '}
+                                <span className="text-slate-500">
+                                  (
                                   {m.arenaVersion === 'classic_rectangular_v1'
-                                    ? 'Classic Rectangular (v1)'
-                                    : 'Hexagonal Arena (v1)'}
+                                    ? 'Classic Rect v1'
+                                    : 'Hex Pitch v1'}
+                                  )
                                 </span>
                               </span>
                               <span className="font-mono-num">

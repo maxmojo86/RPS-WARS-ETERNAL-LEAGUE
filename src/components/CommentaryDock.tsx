@@ -154,7 +154,7 @@ export const CommentaryDock: React.FC<CommentaryDockProps> = ({
             </div>
             <p className="text-sm text-slate-100 leading-snug line-clamp-2">
               {activeLine?.text ??
-                'Standing by in the Eternal Colosseum broadcast booth...'}
+                'Standing by in The Tesseract broadcast booth...'}
             </p>
           </div>
         </div>

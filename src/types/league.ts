@@ -2,6 +2,8 @@ export type FactionId = 'rock' | 'paper' | 'scissors';
 
 export type ArenaVersion = 'classic_rectangular_v1' | 'hexagonal_v1';
 
+export type RulesetVersion = 'v1.0_36s_ot' | 'v1.1_42s_ot';
+
 export type DrawReason = 'arena_wipeout' | 'time_limit' | null;
 
 export type CoachTacticId =
@@ -49,7 +51,55 @@ export type CameraMode =
   | 'sideline_low'
   | 'analyst_booth';
 
+export type CinematicCameraShotId =
+  | 'exterior_establishing'
+  | 'outer_cube_orbit'
+  | 'connecting_beam_flight'
+  | 'inner_stadium_reveal'
+  | 'overhead_hex_pitch'
+  | 'grandstand_flythrough'
+  | 'jumbotron_closeup'
+  | 'player_tunnel_shot'
+  | 'commentary_booth_reveal'
+  | 'championship_orbit';
+
+export type StadiumLightingMood =
+  | 'normal'
+  | 'kickoff'
+  | 'elimination'
+  | 'indirect_assist'
+  | 'var'
+  | 'overtime'
+  | 'kiss_cam'
+  | 'crowd_disturbance'
+  | 'victory'
+  | 'championship';
+
 export type CommentatorId = 'vance' | 'mara' | 'brix';
+
+export type PunditId = 'gideon' | 'celeste' | 'tomas';
+
+export type BroadcastSpeakerId = CommentatorId | PunditId | 'mike';
+
+export type RpsnProgrammeId =
+  | 'sportscenter'
+  | 'matchday'
+  | 'from_the_stands'
+  | 'the_final_cut'
+  | 'legends';
+
+export type SchedulePresetId =
+  | 'development'
+  | 'standard'
+  | 'extended'
+  | 'eternal_tv';
+
+export type BroadcastQualityId = 'low' | 'medium' | 'high';
+
+export type BroadcastOperationMode =
+  | 'normal'
+  | 'intermission'
+  | 'maintenance';
 
 export type AthleteAIState =
   | 'HUNT'
@@ -363,6 +413,9 @@ export interface MatchArchiveRecord {
   id: string;
   seed: number;
   arenaVersion: ArenaVersion;
+  venueName?: string;
+  rulesetVersion?: RulesetVersion;
+  regulationSeconds?: number;
   season: number;
   week: number;
   matchInWeek: number;
@@ -432,6 +485,63 @@ export interface HistoricalMilestone {
   summary: string;
 }
 
+export interface PredictionMemoryRecord {
+  matchId: string;
+  season: number;
+  week: number;
+  predictedWinner: FactionId;
+  actualWinner: FactionId | null;
+  wasDraw: boolean;
+  correct: boolean;
+  timestamp: number;
+}
+
+export interface MemorableMatchMemory {
+  matchId: string;
+  season: number;
+  week: number;
+  reason: string;
+  timestamp: number;
+}
+
+export interface TacticalDecisionMemory {
+  matchId: string;
+  season: number;
+  faction: FactionId;
+  doctrine: StrategicDoctrineId;
+  won: boolean;
+  summary: string;
+}
+
+export interface FanIncidentMemory {
+  fanId: string;
+  fanName: string;
+  matchId: string;
+  eventType: string;
+  summary: string;
+  timestamp: number;
+}
+
+export interface DisagreementMemory {
+  matchId: string;
+  withSpeaker: BroadcastSpeakerId;
+  topic: string;
+  stance: string;
+  timestamp: number;
+}
+
+export interface IndividualVoiceMemory {
+  speakerId: CommentatorId | PunditId;
+  predictions: PredictionMemoryRecord[];
+  wrongPredictions: PredictionMemoryRecord[];
+  favouriteAthletes: Record<string, { name: string; faction: FactionId; affinity: number; lastReason: string }>;
+  coachOpinions: Record<FactionId, { sentiment: number; lastMatchId: string | null; note: string }>;
+  memorableMatches: MemorableMatchMemory[];
+  historicTacticalDecisions: TacticalDecisionMemory[];
+  recurringFanIncidents: FanIncidentMemory[];
+  previousDisagreements: DisagreementMemory[];
+}
+
 export interface CommentatorMemory {
   totalMatchesCalled: number;
   allTimeDraws: number;
@@ -448,14 +558,17 @@ export interface CommentatorMemory {
   rivalries: Record<string, RivalryRecord>;
   milestones: HistoricalMilestone[];
   recentTopicsUsed: string[];
+  individualMemories?: Record<CommentatorId | PunditId, IndividualVoiceMemory>;
 }
 
 export interface CommentaryLine {
   id: string;
   matchId?: string;
   speaker: CommentatorId;
+  voiceId?: BroadcastSpeakerId;
   speakerName: string;
   speakerRole: string;
+  programme?: RpsnProgrammeId;
   text: string;
   priority: 'low' | 'normal' | 'high' | 'urgent';
   historicalTag?: string;
@@ -499,9 +612,13 @@ export interface FantasyRosterState {
 
 export interface LeaguePersistentState {
   season: number;
-  week: number; // 1 to 6 per season (3 matches per week = 18 matches per season)
+  week: number; // 1..seasonWeeksTarget
   matchInWeek: number; // 1 to 3
   totalMatchesCompleted: number;
+  schedulePreset?: SchedulePresetId;
+  /** Locked for the active season; preset changes apply only to newly started seasons. */
+  currentSeasonMatchesTarget?: number;
+  currentSeasonWeeksTarget?: number;
   standings: Record<FactionId, FactionStanding>;
   coaches: Record<FactionId, CoachState>;
   lastSavedAt: number;
@@ -536,15 +653,21 @@ export interface RefereeDisplayState {
 }
 
 export type BroadcastSegment =
+  | 'sportscenter_desk'
   | 'pre_match_analysis'
   | 'team_introductions'
   | 'live_match'
   | 'referee_review'
   | 'match_highlights'
+  | 'from_the_stands_feature'
   | 'post_match_discussion'
+  | 'the_final_cut_debate'
+  | 'rpsn_legends_feature'
   | 'league_standings'
   | 'historical_statistics'
-  | 'next_fixture_preview';
+  | 'next_fixture_preview'
+  | 'intermission_slate'
+  | 'maintenance_slate';
 
 export interface BroadcastHighlight {
   id: string;
@@ -569,23 +692,118 @@ export interface BroadcastConfig {
   creatorSupportLabel: string;
   creatorSupportUrl: string;
   diagnosticsEnabled: boolean;
+  schedulePreset: SchedulePresetId;
+  commentaryVolume: number; // 0..1
+  crowdVolume: number;      // 0..1
+  broadcastQuality: BroadcastQualityId;
+  operationMode: BroadcastOperationMode;
+  maintenanceMessage: string;
+  externalStreamConfirmed: boolean;
+  /** Disabled experimental feature flag for competitive suspension on pitch invasions. */
+  experimentalCompetitiveSuspensionEnabled: boolean;
+  reliabilityTestMode: boolean;
+  reducedMotion: boolean;
+  reducedEffects: boolean;
+}
+
+export type FanPersonalityArchetype =
+  | 'diehard_ultra'
+  | 'stat_nerd'
+  | 'cynical_veteran'
+  | 'optimistic_superfan'
+  | 'costume_mascot'
+  | 'tactical_armchair_coach'
+  | 'casual_socialite'
+  | 'dramatic_heckler';
+
+export interface FanRelationship {
+  otherFanId: string;
+  otherFanName: string;
+  relation: 'spouse' | 'partner' | 'sibling' | 'best_friend' | 'section_rival';
+}
+
+export interface FanInterviewRecord {
+  matchId: string;
+  season: number;
+  week: number;
+  topic: string;
+  quote: string;
+  timestamp: number;
+}
+
+export interface PersistentFan {
+  id: string;
+  name: string;
+  age: number; // strictly adult (21-74)
+  faction: FactionId;
+  section: string;
+  personality: FanPersonalityArchetype;
+  favouriteAthleteId: string;
+  favouriteAthleteName: string;
+  coachOpinion: number; // -100..+100
+  relationship: FanRelationship;
+  matchesAttended: number;
+  seasonsAttended: number;
+  broadcastAppearances: number;
+  costumeProp: string;
+  catchphrase: string;
+  interviewHistory: FanInterviewRecord[];
 }
 
 export type FanEventType =
   | 'fan_reaction_closeup'
   | 'live_fan_interview'
+  | 'fan_celebration'
+  | 'disappointed_supporters'
+  | 'funny_costumes'
   | 'kiss_cam'
+  | 'marriage_proposal'
+  | 'stadium_wave'
+  | 'protest_banner'
   | 'coordinated_chant'
+  | 'fans_falling_asleep'
+  | 'premature_celebration'
   | 'tifo_display'
   | 'crowd_protest';
+
+export type KissCamOutcome =
+  | 'kiss'
+  | 'declined_awkward'
+  | 'declined_rival'
+  | 'high_five';
+
+export type CrowdDisturbanceType =
+  | 'supporter_argument'
+  | 'localised_disturbance'
+  | 'pitch_invasion'
+  | 'objects_thrown'
+  | 'security_intervention';
+
+export interface CrowdDisturbanceEvent {
+  id: string;
+  type: CrowdDisturbanceType;
+  faction: FactionId | null;
+  section: string;
+  title: string;
+  detail: string;
+  involvedFanIds: string[];
+  involvedFanNames: string[];
+  startedAt: number;
+  durationSec: number;
+  cosmeticOnly: boolean;
+  /** Strictly false unless experimentalCompetitiveSuspensionEnabled is toggled on. */
+  competitiveSuspensionActive: boolean;
+}
 
 export interface LivingCrowdConfig {
   enabled: boolean;
   minIntervalSec: number;
-  /** Permanently disabled in Broadcast Foundation: zero competitive impact. */
+  /** Permanently disabled in Phase 2: zero competitive impact. */
   psychologicalEffectsEnabled: false;
-  /** Permanently disabled in Broadcast Foundation: zero crowd penalties. */
+  /** Permanently disabled in Phase 2: zero crowd penalties. */
   crowdPenaltiesEnabled: false;
+  /** Disabled experimental flag separating cosmetic disturbance presentation from match suspension. */
+  experimentalCompetitiveSuspensionEnabled: boolean;
 }
 
 export interface FanEvent {
@@ -595,9 +813,79 @@ export interface FanEvent {
   title: string;
   subtitle: string;
   badgeText: string;
+  section?: string;
+  featuredFanIds?: string[];
+  featuredFanNames?: string[];
+  kissCamOutcome?: KissCamOutcome;
+  pictureInPicture?: boolean;
   startedAt: number;
   durationSec: number;
   cosmeticOnly: true;
+}
+
+export type MikeCheckAnimationState =
+  | 'hidden'
+  | 'idle'
+  | 'walking'
+  | 'interviewing'
+  | 'reacting'
+  | 'signoff';
+
+export type MikeCheckSubjectType =
+  | 'fan'
+  | 'coach'
+  | 'eliminated_athlete'
+  | 'security';
+
+export interface MikeCheckInterviewState {
+  active: boolean;
+  animation: MikeCheckAnimationState;
+  subjectType: MikeCheckSubjectType;
+  subjectId: string | null;
+  subjectName: string;
+  subjectRole: string;
+  subjectFaction: FactionId | null;
+  question: string;
+  answer: string;
+  stage: 'question' | 'answer' | 'wrap';
+  startedAt: number;
+  durationSec: number;
+}
+
+export interface RpsnProgrammeMeta {
+  id: RpsnProgrammeId;
+  title: string;
+  tagline: string;
+  accentHex: string;
+  badgeText: string;
+}
+
+export interface LegendsProfileFeature {
+  athleteId: string;
+  name: string;
+  nickname: string;
+  faction: FactionId;
+  archetype: string;
+  headline: string;
+  narrative: string;
+  careerElims: number;
+  careerMvps: number;
+  careerWins: number;
+  bestMatchElims: number;
+  championshipNote: string;
+}
+
+export interface AftershowDebateCard {
+  matchId: string;
+  topic: string;
+  punditStances: Array<{
+    punditId: PunditId;
+    name: string;
+    faction: FactionId;
+    philosophy: string;
+    take: string;
+    memoryReference?: string;
+  }>;
 }
 
 export type RecoveryIncidentCategory =
@@ -607,7 +895,8 @@ export type RecoveryIncidentCategory =
   | 'simulation_stall'
   | 'persistence_failure'
   | 'browser_reload_recovery'
-  | 'duplicate_commit_prevented';
+  | 'duplicate_commit_prevented'
+  | 'emergency_recovery';
 
 export interface RecoveryIncident {
   id: string;
@@ -624,18 +913,37 @@ export interface SystemDiagnosticsSnapshot {
   completedMatches: number;
   fps: number;
   targetFps: number;
+  droppedFrames: number;
   webglContextHealthy: boolean;
   webglContextLosses: number;
+  gpuGeometries: number;
+  gpuTextures: number;
+  gpuGeometriesDelta: number;
+  gpuTexturesDelta: number;
   simulationHealthy: boolean;
   lastSimStepAt: number;
   commentaryHealthy: boolean;
   commentaryRecoveries: number;
+  speechQueueFailures: number;
   persistenceHealthy: boolean;
   lastSuccessfulSaveAt: number | null;
   persistenceBackend: 'indexeddb' | 'localstorage_backup' | 'memory';
+  saveFailures: number;
+  unexpectedResets: number;
   duplicateCommitsPrevented: number;
+  archivedMatchesCount: number;
+  estimatedDbSizeKB: number;
   memoryUsedMB: number | null;
+  memoryInitialMB: number | null;
+  memoryGrowthMB: number | null;
   memoryLimitMB: number | null;
+  /** Clearly separated clocks: competitive sim, presentation, and real-world broadcast */
+  competitiveSimSecondsTotal: number;
+  presentationSecondsTotal: number;
+  realWorldBroadcastSeconds: number;
+  /** Clear distinction between local simulation and confirmed external stream */
+  streamStatus: 'local_simulation_only' | 'external_stream_confirmed';
+  reliabilityTestMode: boolean;
   incidents: RecoveryIncident[];
 }
 
@@ -643,15 +951,24 @@ export interface LiveMatchSnapshot {
   matchId: string;
   seed: number;
   arenaVersion: ArenaVersion;
+  venueName: string;
+  rulesetVersion: RulesetVersion;
+  regulationSeconds: number;
   season: number;
   week: number;
   matchInWeek: number;
+  seasonMatchesTarget: number;
+  seasonWeeksTarget: number;
+  schedulePreset: SchedulePresetId;
+  operationMode: BroadcastOperationMode;
+  maintenanceMessage: string;
   phase: BroadcastPhase;
+  activeProgramme: RpsnProgrammeId;
   broadcastSegment: BroadcastSegment;
   segmentCountdown: number;
   phaseCountdown: number; // seconds left in pre_match or post_match
   matchClock: number;     // seconds elapsed in live_match
-  overtimeRadius: number; // Active hexagonal overtime circumradius (contracts when > 36s)
+  overtimeRadius: number; // Active hexagonal overtime circumradius (contracts when > 42s in v1.1)
   overtimeActive: boolean;
   crowdHype: number;      // 0-100
   counts: Record<FactionId, number>;
@@ -664,11 +981,16 @@ export interface LiveMatchSnapshot {
   recentRefereeEvents: RefereeEvent[];
   refereeState: RefereeDisplayState;
   activeFanEvent: FanEvent | null;
+  activeDisturbance: CrowdDisturbanceEvent | null;
+  mikeCheck: MikeCheckInterviewState;
+  aftershowDebate: AftershowDebateCard | null;
+  legendsFeature: LegendsProfileFeature | null;
   matchHighlights: BroadcastHighlight[];
   lastWinner: FactionId | null;
   lastMatchWasDraw: boolean;
   lastArchive: MatchArchiveRecord | null;
   activeSpeaker: CommentatorId | null;
+  activeVoiceId: BroadcastSpeakerId | null;
   activeLine: CommentaryLine | null;
   commentaryFeed: CommentaryLine[];
   postMatchPanelLines: CommentaryLine[];

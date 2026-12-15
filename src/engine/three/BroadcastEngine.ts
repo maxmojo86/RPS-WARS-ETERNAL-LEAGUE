@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
   BroadcastPhase,
+  BroadcastQualityId,
   CameraMode,
+  CinematicCameraShotId,
   CommentatorId,
   EliminationEvent,
   FactionId,
@@ -17,6 +19,7 @@ import { OVERTIME_START_SEC } from '../simulation/battleSim';
 import { broadcastHealthMonitor } from '../broadcast/healthMonitor';
 import { FACTION_LIST, FACTIONS } from '../simulation/leagueData';
 import { AthleteModelFactory, AthleteRig } from './athleteModels';
+import { MikeCheckReporter } from './mikeCheckModel';
 import { TheHandReferee } from './refereeModel';
 import { buildChampionshipStadium, StadiumResources } from './stadiumBuilder';
 import { createContactShadowTexture } from './stadiumTextures';
@@ -57,6 +60,19 @@ const _camLookCurrent = new THREE.Vector3(0, 1, 0);
 const _dummy = new THREE.Object3D();
 const _color = new THREE.Color();
 
+export const CINEMATIC_CAMERA_SHOTS: readonly CinematicCameraShotId[] = [
+  'exterior_establishing',
+  'outer_cube_orbit',
+  'connecting_beam_flight',
+  'inner_stadium_reveal',
+  'overhead_hex_pitch',
+  'grandstand_flythrough',
+  'jumbotron_closeup',
+  'player_tunnel_shot',
+  'commentary_booth_reveal',
+  'championship_orbit',
+] as const;
+
 export class BroadcastEngine {
   private container: HTMLElement;
   private renderer: THREE.WebGLRenderer;
@@ -65,12 +81,17 @@ export class BroadcastEngine {
   private isSoftwareGl: boolean;
   private stadium: StadiumResources;
   private referee: TheHandReferee;
+  private mikeCheck: MikeCheckReporter;
+  private disturbancePropGroup: THREE.Group;
+  private disturbancePropGeos: THREE.BufferGeometry[] = [];
+  private disturbancePropMats: THREE.Material[] = [];
   private tifoBannerMesh: THREE.Mesh;
   private tifoBannerMat: THREE.MeshBasicMaterial;
   private tifoTexture: THREE.CanvasTexture;
   private lastTifoFaction: FactionId | null = null;
   private athleteFactory: AthleteModelFactory;
   private athleteRigs = new Map<string, AthleteRig>();
+  private gpuSampleAccum = 0;
 
   // Pooled particles, shockwaves, and optional 3D tactical arrows
   private particlesMesh: THREE.InstancedMesh;
@@ -84,6 +105,10 @@ export class BroadcastEngine {
   private autoCutTimer = 0;
   private autoShotIndex = 0;
   private autoSideIndex = 2; // Cycles across all 6 hexagonal stadium sides (0..5)
+  private cinematicTimer = 0;
+  private cinematicShotIndex = 0;
+  private reducedMotion = false;
+  private reducedEffects = false;
   private orbitYawOffset = 0;
   private dragging = false;
   private lastPointerX = 0;
@@ -153,15 +178,15 @@ export class BroadcastEngine {
 
     // 3. Scene, Twilight Atmosphere & Mandatory Procedural RoomEnvironment IBL
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0a1120);
-    this.scene.fog = new THREE.FogExp2(0x0a1120, 0.0064);
+    this.scene.background = new THREE.Color(0x09101f);
+    this.scene.fog = new THREE.FogExp2(0x09101f, 0.0028);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    // 4. Broadcast Camera (frames entire hexagonal stadium on first paint)
-    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.2, 340);
+    // 4. Broadcast Camera (extended far clip 560m to frame the full monumental outer Tesseract)
+    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.2, 560);
     this.camera.position.set(0, 31, 48);
     this.camera.lookAt(0, 1, 0);
 
@@ -195,6 +220,34 @@ export class BroadcastEngine {
     // 6b. Mount "The Hand" 3D Neutral Referee
     this.referee = new TheHandReferee(maxAniso);
     this.scene.add(this.referee.root);
+
+    // 6b-2. Mount "Mike Check" 3D Stadium Correspondent (blue blazer microphone reporter)
+    this.mikeCheck = new MikeCheckReporter();
+    this.scene.add(this.mikeCheck.group);
+
+    // 6b-3. Lightweight pooled cosmetic 3D prop for stylised pitch invasions / thrown souvenirs (outer apron only)
+    this.disturbancePropGroup = new THREE.Group();
+    const foamBodyGeo = new THREE.CapsuleGeometry(0.45, 0.7, 6, 10);
+    const foamHatGeo = new THREE.ConeGeometry(0.55, 0.85, 8);
+    const foamBodyMat = new THREE.MeshStandardMaterial({
+      color: 0xf43f5e,
+      roughness: 0.55,
+      metalness: 0.05,
+    });
+    const foamHatMat = new THREE.MeshStandardMaterial({
+      color: 0xfacc15,
+      roughness: 0.4,
+      metalness: 0.1,
+    });
+    this.disturbancePropGeos.push(foamBodyGeo, foamHatGeo);
+    this.disturbancePropMats.push(foamBodyMat, foamHatMat);
+    const bodyMesh = new THREE.Mesh(foamBodyGeo, foamBodyMat);
+    bodyMesh.position.y = 0.85;
+    const hatMesh = new THREE.Mesh(foamHatGeo, foamHatMat);
+    hatMesh.position.y = 1.75;
+    this.disturbancePropGroup.add(bodyMesh, hatMesh);
+    this.disturbancePropGroup.visible = false;
+    this.scene.add(this.disturbancePropGroup);
 
     // 6c. Cosmetic 3D Stadium Tifo Banner (unfurls during Living Crowd tifo_display events)
     const tifoCanvas = document.createElement('canvas');
@@ -336,6 +389,33 @@ export class BroadcastEngine {
     this.targetFps = Math.max(15, Math.min(60, fps));
   }
 
+  public setBroadcastQuality(quality: BroadcastQualityId): void {
+    if (this.isSoftwareGl) {
+      this.renderer.setPixelRatio(quality === 'low' ? 0.75 : 1);
+      this.renderer.shadowMap.enabled = false;
+    } else if (quality === 'low') {
+      this.renderer.setPixelRatio(0.85);
+      this.renderer.shadowMap.enabled = false;
+    } else if (quality === 'medium') {
+      this.renderer.setPixelRatio(1);
+      this.renderer.shadowMap.enabled = true;
+    } else {
+      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      this.renderer.shadowMap.enabled = true;
+    }
+    this.stadium.tesseract.setQualityPreset(quality);
+    this.stadium.jumbotron.setQualityPreset(quality);
+    this.handleResize();
+  }
+
+  public setAccessibility(reducedMotion: boolean, reducedEffects: boolean): void {
+    this.reducedMotion = reducedMotion;
+    this.reducedEffects = reducedEffects;
+    this.stadium.tesseract.setReducedEffects(reducedEffects);
+    this.stadium.jumbotron.setAccessibility(reducedMotion, reducedEffects);
+    this.stadium.lightingDirector.setAccessibility(reducedMotion, reducedEffects);
+  }
+
   private drawTifoBanner(faction: FactionId): void {
     const canvas = this.tifoTexture.image as HTMLCanvasElement;
     const ctx = canvas.getContext('2d');
@@ -444,6 +524,11 @@ export class BroadcastEngine {
   }
 
   private spawnEliminationVfx(ev: EliminationEvent): void {
+    // Trigger smooth faction-coloured architectural pulse in The Tesseract
+    this.stadium.lightingDirector.triggerEliminationPulse(ev.killerFaction);
+
+    if (this.reducedEffects) return;
+
     const vColor = _color.set(FACTIONS[ev.victimFaction].primaryHex);
     let spawned = 0;
     for (const p of this.particles) {
@@ -544,6 +629,14 @@ export class BroadcastEngine {
 
       try {
         this.renderer.render(this.scene, this.camera);
+        this.gpuSampleAccum += dt;
+        if (this.gpuSampleAccum >= 2.0) {
+          this.gpuSampleAccum = 0;
+          broadcastHealthMonitor.recordGpuMemory(
+            this.renderer.info.memory.geometries,
+            this.renderer.info.memory.textures,
+          );
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'WebGL render failure';
         broadcastHealthMonitor.recordIncident('render_failure', msg, true);
@@ -625,6 +718,32 @@ export class BroadcastEngine {
         snap.overtimeActive,
       );
 
+      // 1b-2. Update "Mike Check" 3D Stadium Correspondent
+      this.mikeCheck.update(dt, snap.mikeCheck, this.camera.position);
+
+      // 1b-3. Cosmetic 3D prop for stylised pitch invasions / thrown souvenirs (outer touchline apron only, zero sim impact)
+      const dist = snap.activeDisturbance;
+      if (dist && (dist.type === 'pitch_invasion' || dist.type === 'objects_thrown')) {
+        this.disturbancePropGroup.visible = true;
+        const apronRadius = HEX_INRADIUS + 1.4;
+        const speed = dist.type === 'pitch_invasion' ? 1.35 : 0.7;
+        const ang = this.elapsed * speed;
+        const hop =
+          dist.type === 'pitch_invasion'
+            ? Math.abs(Math.sin(this.elapsed * 9.5)) * 0.65
+            : Math.abs(Math.sin(this.elapsed * 5.2)) * 1.45;
+        this.disturbancePropGroup.position.set(
+          Math.cos(ang) * apronRadius,
+          hop,
+          Math.sin(ang) * apronRadius,
+        );
+        this.disturbancePropGroup.rotation.y = -ang;
+        this.disturbancePropGroup.rotation.z =
+          dist.type === 'objects_thrown' ? this.elapsed * 4.5 : Math.sin(this.elapsed * 9.5) * 0.25;
+      } else {
+        this.disturbancePropGroup.visible = false;
+      }
+
       // 1c. Cosmetic Stadium Tifo Banner (unfurls during Living Crowd tifo_display events)
       const isTifo = snap.activeFanEvent?.type === 'tifo_display';
       if (isTifo && snap.activeFanEvent?.faction) {
@@ -653,15 +772,19 @@ export class BroadcastEngine {
       }
     }
 
-    // 2. Scroll LED ribbon board slowly
-    this.stadium.ribbonBoard.texture.offset.x = (this.elapsed * 0.045) % 1;
+    // 2. Scroll LED ribbon board slowly & update Hypercube Jumbotron + Event-Driven Lighting Director
+    if (!this.reducedMotion) {
+      this.stadium.ribbonBoard.texture.offset.x = (this.elapsed * 0.045) % 1;
+    }
+    this.stadium.jumbotron.update(dt, snap);
+    this.stadium.lightingDirector.update(dt, this.elapsed, snap);
 
     // 3. Animate Instanced Stadium Crowd (stadium wave & hype bounce)
     const hypeNorm = snap ? snap.crowdHype / 100 : 0.35;
     const basePos = this.stadium.crowdBasePositions;
     const phases = this.stadium.crowdPhases;
     const count = this.stadium.crowdMesh.count;
-    const jumpAmp = 0.06 + hypeNorm * 0.34;
+    const jumpAmp = this.reducedMotion ? 0.02 : 0.06 + hypeNorm * 0.34;
     const freq = 3.2 + hypeNorm * 4.5;
 
     for (let i = 0; i < count; i++) {
@@ -776,18 +899,91 @@ export class BroadcastEngine {
   private updateCameraDirector(dt: number): void {
     const snap = this.latestSnapshot;
     const phase: BroadcastPhase = snap?.phase ?? 'pre_match';
+    const seg = snap?.broadcastSegment ?? 'pre_match_analysis';
+    const motionScale = this.reducedMotion ? 0.0 : 1.0;
 
-    // Decide effective camera shot
+    let framingMikeCheck = false;
+    let activeCinematic: CinematicCameraShotId | null = null;
+
+    // Decide effective camera shot (programme-aware in Auto mode)
     let effectiveMode: Exclude<CameraMode, 'auto'> = 'broadcast_wide';
+
+    const isChampionshipPostMatch =
+      phase === 'post_match' &&
+      snap?.lastArchive !== null &&
+      snap?.lastArchive !== undefined &&
+      snap.lastArchive.week === snap.seasonWeeksTarget &&
+      snap.lastArchive.matchInWeek === 3;
 
     if (this.cameraMode !== 'auto') {
       effectiveMode = this.cameraMode;
-    } else if (phase === 'post_match') {
+    } else if (seg === 'from_the_stands_feature' && snap?.mikeCheck?.active) {
+      framingMikeCheck = true;
+      effectiveMode = 'sideline_low';
+    } else if (
+      seg === 'the_final_cut_debate' ||
+      seg === 'post_match_discussion' ||
+      (phase === 'post_match' &&
+        !isChampionshipPostMatch &&
+        seg !== 'rpsn_legends_feature' &&
+        seg !== 'league_standings' &&
+        seg !== 'historical_statistics' &&
+        seg !== 'next_fixture_preview' &&
+        seg !== 'match_highlights' &&
+        seg !== 'referee_review')
+    ) {
       effectiveMode = 'analyst_booth';
-    } else if (phase === 'pre_match') {
-      effectiveMode = 'broadcast_wide';
+    } else if (phase !== 'live_match') {
+      // Pre-match, intermissions & post-match showcase all 10 cinematic Tesseract camera sequences
+      this.cinematicTimer += dt;
+      if (this.cinematicTimer > 6.5) {
+        this.cinematicTimer = 0;
+        this.cinematicShotIndex =
+          (this.cinematicShotIndex + 1) % CINEMATIC_CAMERA_SHOTS.length;
+      }
+
+      if (isChampionshipPostMatch) {
+        activeCinematic = 'championship_orbit';
+      } else if (seg === 'sportscenter_desk' || seg === 'intermission_slate') {
+        const exteriorShots: CinematicCameraShotId[] = [
+          'exterior_establishing',
+          'outer_cube_orbit',
+          'connecting_beam_flight',
+          'inner_stadium_reveal',
+        ];
+        activeCinematic = exteriorShots[this.cinematicShotIndex % exteriorShots.length];
+      } else if (seg === 'team_introductions') {
+        activeCinematic =
+          this.cinematicShotIndex % 2 === 0
+            ? 'player_tunnel_shot'
+            : 'grandstand_flythrough';
+      } else if (seg === 'pre_match_analysis') {
+        const preShots: CinematicCameraShotId[] = [
+          'exterior_establishing',
+          'connecting_beam_flight',
+          'jumbotron_closeup',
+          'commentary_booth_reveal',
+          'overhead_hex_pitch',
+        ];
+        activeCinematic = preShots[this.cinematicShotIndex % preShots.length];
+      } else if (seg === 'referee_review' || seg === 'match_highlights') {
+        activeCinematic =
+          this.cinematicShotIndex % 2 === 0
+            ? 'jumbotron_closeup'
+            : 'overhead_hex_pitch';
+      } else if (seg === 'rpsn_legends_feature' || seg === 'historical_statistics') {
+        const docShots: CinematicCameraShotId[] = [
+          'outer_cube_orbit',
+          'grandstand_flythrough',
+          'inner_stadium_reveal',
+          'championship_orbit',
+        ];
+        activeCinematic = docShots[this.cinematicShotIndex % docShots.length];
+      } else {
+        activeCinematic = CINEMATIC_CAMERA_SHOTS[this.cinematicShotIndex];
+      }
     } else {
-      // Intelligent live broadcast director cuts every 7.5 seconds across all 6 stadium sides
+      // Live match: prioritize clear, unobstructed action & tactical cameras
       this.autoCutTimer += dt;
       if (this.autoCutTimer > 7.5) {
         this.autoCutTimer = 0;
@@ -835,27 +1031,36 @@ export class BroadcastEngine {
     }
 
     const yaw = this.orbitYawOffset;
+    const t = this.elapsed * motionScale;
     const activeEdge = HEX_EDGES[this.autoSideIndex % HEX_EDGES.length];
 
-    if (effectiveMode === 'analyst_booth') {
+    if (activeCinematic) {
+      this.applyCinematicShot(activeCinematic, t, yaw, snap);
+    } else if (framingMikeCheck) {
+      this.mikeCheck.getWorldFocusPoint(_camTargetLook);
+      _camTargetPos.set(
+        _camTargetLook.x - 4.8 + Math.sin(t * 0.4) * 0.6,
+        _camTargetLook.y + 1.15,
+        _camTargetLook.z - 5.2,
+      );
+    } else if (effectiveMode === 'analyst_booth') {
       const bc = this.stadium.boothWorldCenter;
       const speaker = snap?.activeSpeaker ?? 'vance';
       const speakerOffsetX = speaker === 'mara' ? -1.45 : speaker === 'brix' ? 1.45 : 0;
       _camTargetPos.set(
-        bc.x + speakerOffsetX * 0.45 + Math.sin(this.elapsed * 0.45) * 0.55,
+        bc.x + speakerOffsetX * 0.45 + Math.sin(t * 0.45) * 0.55,
         bc.y + 2.05,
         bc.z + 5.15,
       );
       _camTargetLook.set(bc.x + speakerOffsetX * 0.72, bc.y + 1.65, bc.z - 0.35);
     } else if (effectiveMode === 'broadcast_wide') {
-      // Frames the entire regular hexagonal pitch cleanly from elevated stadium bowl viewpoints
       const sideBaseAngle =
         this.cameraMode === 'auto' && phase === 'live_match'
           ? Math.atan2(activeEdge.outwardNormal.x, activeEdge.outwardNormal.z)
           : 0;
       const orbitAngle =
         phase === 'pre_match'
-          ? Math.sin(this.elapsed * 0.22) * 0.42 + yaw
+          ? Math.sin(t * 0.22) * 0.42 + yaw
           : sideBaseAngle + yaw;
       const radius = 48.5;
       _camTargetPos.set(
@@ -865,7 +1070,7 @@ export class BroadcastEngine {
       );
       _camTargetLook.set(avgX * 0.25, 0.8, avgZ * 0.25);
     } else if (effectiveMode === 'action_follow' && hotAthlete) {
-      const angle = this.elapsed * 0.22 + yaw;
+      const angle = t * 0.22 + yaw;
       _camTargetPos.set(
         hotAthlete.x + Math.sin(angle) * 15.0,
         9.4,
@@ -873,7 +1078,6 @@ export class BroadcastEngine {
       );
       _camTargetLook.set(hotAthlete.x, 1.4, hotAthlete.z);
     } else if (effectiveMode === 'overhead_tactical') {
-      // Complete top-down framing of all 6 hexagonal sides and 3 equal territories
       const panAngle = yaw;
       const slightTilt = 4.5;
       _camTargetPos.set(
@@ -890,7 +1094,7 @@ export class BroadcastEngine {
           : (((Math.round((yaw / (Math.PI / 3)) % 6) + 2) % 6) + 6) % 6;
       const sideEdge = HEX_EDGES[edgeIdx];
       const sidelineDist = HEX_INRADIUS + 2.6;
-      const swayAlongEdge = Math.sin(this.elapsed * 0.32) * 7.5;
+      const swayAlongEdge = Math.sin(t * 0.32) * 7.5;
       _camTargetPos.set(
         sideEdge.outwardNormal.x * sidelineDist + sideEdge.tangent.x * swayAlongEdge,
         5.5,
@@ -899,7 +1103,12 @@ export class BroadcastEngine {
       _camTargetLook.set(avgX * 0.55, 1.4, avgZ * 0.55);
     }
 
-    const dampLambda = effectiveMode === 'analyst_booth' ? 3.8 : 2.9;
+    const dampLambda =
+      effectiveMode === 'analyst_booth'
+        ? 3.8
+        : activeCinematic
+          ? 2.1
+          : 2.9;
     this.camera.position.x = THREE.MathUtils.damp(
       this.camera.position.x,
       _camTargetPos.x,
@@ -939,6 +1148,131 @@ export class BroadcastEngine {
     );
 
     this.camera.lookAt(_camLookCurrent);
+
+    // Camera-dependent Tesseract occlusion fading & overhead Jumbotron hiding
+    const isOverheadView =
+      effectiveMode === 'overhead_tactical' ||
+      activeCinematic === 'overhead_hex_pitch';
+    this.stadium.tesseract.updateCameraOcclusion(
+      this.camera.position,
+      _camLookCurrent,
+      isOverheadView,
+      dt,
+    );
+    const hideJumbotron =
+      isOverheadView ||
+      (this.camera.position.y > 50 &&
+        Math.hypot(this.camera.position.x, this.camera.position.z) < 26);
+    this.stadium.jumbotron.setOverheadHidden(hideJumbotron);
+  }
+
+  /**
+   * Computes camera position & look-at target for all 10 cinematic stadium sequences
+   * of THE TESSERACT during pre-match, intermissions, and post-match broadcasts.
+   */
+  private applyCinematicShot(
+    shot: CinematicCameraShotId,
+    t: number,
+    yaw: number,
+    snap: LiveMatchSnapshot | null,
+  ): void {
+    switch (shot) {
+      case 'exterior_establishing': {
+        const ang = 0.62 + Math.sin(t * 0.14) * 0.18 + yaw;
+        _camTargetPos.set(Math.sin(ang) * 148, 56, Math.cos(ang) * 148);
+        _camTargetLook.set(0, 26, 0);
+        break;
+      }
+      case 'outer_cube_orbit': {
+        const ang = t * 0.14 + 0.4 + yaw;
+        _camTargetPos.set(Math.sin(ang) * 126, 46 + Math.sin(t * 0.25) * 6, Math.cos(ang) * 126);
+        _camTargetLook.set(0, 22, 0);
+        break;
+      }
+      case 'connecting_beam_flight': {
+        // Glide cleanly alongside connecting beam #6 (SE upper diagonal beam) toward the inner cube
+        const beamMid = this.stadium.tesseract.connectingBeamMidpoints[6];
+        const sweep = 0.5 + 0.5 * Math.sin(t * 0.45);
+        _camTargetPos.set(
+          beamMid.x * (1.28 - sweep * 0.42) + 6,
+          beamMid.y * (1.06 - sweep * 0.22) - 4,
+          beamMid.z * (1.28 - sweep * 0.42) - 6,
+        );
+        _camTargetLook.set(0, 14, 0);
+        break;
+      }
+      case 'inner_stadium_reveal': {
+        const ang = 0.25 + Math.sin(t * 0.22) * 0.25 + yaw;
+        const descent = 0.5 + 0.5 * Math.cos(t * 0.35);
+        _camTargetPos.set(
+          Math.sin(ang) * (54 - descent * 14),
+          38 - descent * 20,
+          Math.cos(ang) * (54 - descent * 14),
+        );
+        _camTargetLook.set(0, 4, 0);
+        break;
+      }
+      case 'overhead_hex_pitch': {
+        _camTargetPos.set(Math.sin(yaw) * 4, 76, Math.cos(yaw) * 4);
+        _camTargetLook.set(0, 0, 0);
+        break;
+      }
+      case 'grandstand_flythrough': {
+        const stands = this.stadium.grandstandFocusPoints;
+        const standIdx = Math.floor((t * 0.18) % stands.length + stands.length) % stands.length;
+        const focus = stands[standIdx] ?? stands[0];
+        const ang = Math.atan2(focus.x, focus.z) + Math.sin(t * 0.35) * 0.22;
+        _camTargetPos.set(Math.sin(ang) * 20.5, 11.5, Math.cos(ang) * 20.5);
+        _camTargetLook.set(focus.x, focus.y + 1.2, focus.z);
+        break;
+      }
+      case 'jumbotron_closeup': {
+        const jc = this.stadium.jumbotron.worldCenter;
+        const ang = t * 0.22 + 0.42 + yaw;
+        _camTargetPos.set(
+          jc.x + Math.sin(ang) * 20.5,
+          jc.y - 2.2 + Math.sin(t * 0.3) * 1.4,
+          jc.z + Math.cos(ang) * 20.5,
+        );
+        _camTargetLook.set(jc.x, jc.y, jc.z);
+        break;
+      }
+      case 'player_tunnel_shot': {
+        const factions: FactionId[] = ['rock', 'paper', 'scissors'];
+        const f = factions[Math.floor(this.cinematicShotIndex) % 3];
+        const tPt = this.stadium.tunnelFocusPoints[f];
+        const dirX = -tPt.x;
+        const dirZ = -tPt.z;
+        const len = Math.hypot(dirX, dirZ) || 1;
+        const nx = dirX / len;
+        const nz = dirZ / len;
+        const push = 12.5 - Math.sin(t * 0.35) * 2.5;
+        _camTargetPos.set(tPt.x + nx * push, 3.6, tPt.z + nz * push);
+        _camTargetLook.set(tPt.x, 2.3, tPt.z);
+        break;
+      }
+      case 'commentary_booth_reveal': {
+        const bc = this.stadium.boothWorldCenter;
+        _camTargetPos.set(
+          bc.x + Math.sin(t * 0.35) * 3.8,
+          bc.y + 2.4,
+          bc.z + 9.5,
+        );
+        _camTargetLook.set(bc.x, bc.y + 1.8, bc.z);
+        break;
+      }
+      case 'championship_orbit': {
+        const ang = t * 0.24 + yaw;
+        const pulseR = 62 + Math.sin(t * 0.35) * 12;
+        _camTargetPos.set(
+          Math.sin(ang) * pulseR,
+          34 + Math.cos(t * 0.28) * 10,
+          Math.cos(ang) * pulseR,
+        );
+        _camTargetLook.set(0, snap?.phase === 'post_match' ? 16 : 12, 0);
+        break;
+      }
+    }
   }
 
   public dispose(): void {
@@ -958,6 +1292,9 @@ export class BroadcastEngine {
       this.onContextRestored,
     );
     this.referee.dispose();
+    this.mikeCheck.dispose();
+    this.disturbancePropGeos.forEach((g) => g.dispose());
+    this.disturbancePropMats.forEach((m) => m.dispose());
     this.tifoTexture.dispose();
     this.tifoBannerMesh.geometry.dispose();
     this.tifoBannerMat.dispose();

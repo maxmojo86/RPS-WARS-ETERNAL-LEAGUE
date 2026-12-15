@@ -85,7 +85,7 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
       lines.push(
         makeLine(
           'vance',
-          `Welcome to the Eternal Colosseum! Season ${ctx.season}, Week ${ctx.week} gets underway right now — 33 athletes, three factions, one survivor.`,
+          `Welcome to The Tesseract, the home of the Eternal League! Season ${ctx.season}, Week ${ctx.week} gets underway right now — 33 athletes, three factions, one survivor.`,
           'high',
           'Season Premiere',
         ),
@@ -107,7 +107,7 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
       lines.push(
         makeLine(
           'vance',
-          `Live from the Eternal Colosseum for Season ${ctx.season}, Week ${ctx.week}, Match ${ctx.matchInWeek}! ${streakText}`,
+          `Live from The Tesseract for Season ${ctx.season}, Week ${ctx.week}, Match ${ctx.matchInWeek}! ${streakText}`,
           'high',
           `Match #${totalMatches + 1}`,
         ),
@@ -461,8 +461,8 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
         : `That marks draw number ${totalDraws} across ${ctx.memory.totalMatchesCalled} Eternal League fixtures. All three coaches are already recalibrating their formations for the next kickoff.`;
 
       const turn5Text = finaleChampion
-        ? `Season ${finaleChampion.season} ends in unforgettable drama! Don't go anywhere — the colosseum crew is resetting the pitch for Season ${finaleChampion.season + 1}, Week 1!`
-        : `Catch your breath — the pitch crew is resetting the colosseum for our next scheduled battle!`;
+        ? `Season ${finaleChampion.season} ends in unforgettable drama! Don't go anywhere — The Tesseract grounds crew is resetting the hexagonal pitch for Season ${finaleChampion.season + 1}, Week 1!`
+        : `Catch your breath — The Tesseract crew is resetting the hexagonal pitch for our next scheduled battle!`;
 
       return [
         makeLine(

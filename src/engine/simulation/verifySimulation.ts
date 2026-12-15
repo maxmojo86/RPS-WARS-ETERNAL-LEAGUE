@@ -2,11 +2,31 @@ import {
   AthleteProfile,
   CoachState,
   CoachTacticId,
+  CommentatorId,
   FactionId,
   MatchArchiveRecord,
+  PunditId,
   StrategicDoctrineId,
 } from '../../types/league';
 import { FanEventManager } from '../broadcast/fanEventManager';
+import {
+  ensurePersistentFans,
+  updatePersistentFansAfterMatch,
+} from '../broadcast/persistentFans';
+import {
+  getActiveSeasonTargets,
+  RPSN_PROGRAMMES,
+  SCHEDULE_PRESETS,
+} from '../broadcast/programmeDirector';
+import {
+  ALL_BROADCAST_VOICES,
+  ensureIndividualMemories,
+  generateAftershowDebate,
+  generateLegendsFeature,
+  generateMikeCheckInterview,
+  PUNDIT_IDS,
+  retrieveVerifiedMemorySnippet,
+} from '../broadcast/punditEngine';
 import { LeagueController } from '../LeagueController';
 import { leagueDB } from '../persistence/db';
 import {
@@ -18,6 +38,7 @@ import {
   closestPointInHexagon,
   computeHexBoundaryAvoidance,
   CURRENT_ARENA_VERSION,
+  CURRENT_VENUE_NAME,
   distanceToHexBoundary,
   FACTION_SECTORS,
   getFactionSectorAt,
@@ -29,16 +50,33 @@ import {
   HEX_PLAYABLE_AREA,
   HEX_VERTICES,
   isPointInsideHexagon,
+  LEGACY_VENUE_NAME,
   OVERTIME_MIN_CIRCUMRADIUS,
 } from './arenaGeometry';
 import {
   BattleSimulation,
+  CURRENT_RULESET_VERSION,
   ELIM_RADIUS,
   MAX_SIM_TICKS,
   OVERTIME_START_SEC,
   runHeadlessMatch,
   SIM_FIXED_DT,
 } from './battleSim';
+import {
+  buildTesseractArchitecture,
+  TESSERACT_DIMENSIONS,
+  TESSERACT_EDGES,
+  TESSERACT_FACES,
+  TESSERACT_VERTICES,
+} from '../three/tesseractArchitecture';
+import {
+  HYPERCUBE_4D_EDGES,
+  HYPERCUBE_4D_VERTICES,
+  JUMBOTRON_WORLD_Y,
+  project4DHypercube,
+} from '../three/hypercubeJumbotron';
+import { CINEMATIC_CAMERA_SHOTS } from '../three/BroadcastEngine';
+import * as THREE from 'three';
 import {
   adaptCoachAfterMatch,
   createDefaultCoachLearning,
@@ -1816,8 +1854,12 @@ function run1000MatchStrategicBenchmark(): void {
     indirectAssistsByFaction.paper +
     indirectAssistsByFaction.scissors;
 
-  console.log('\n=== 1,000-MATCH STRATEGIC BALANCE PATCH 1 BENCHMARK (30Hz Fixed Timestep) ===');
-  console.log(`Arena Version: ${CURRENT_ARENA_VERSION} (R=${HEX_CIRCUMRADIUS}m, Area=${HEX_PLAYABLE_AREA.toFixed(2)}m^2)`);
+  console.log(
+    `\n=== 1,000-MATCH OFFICIAL RULES v1.1 (42s REGULATION) BENCHMARK (30Hz Fixed Timestep) ===`,
+  );
+  console.log(
+    `Arena Version: ${CURRENT_ARENA_VERSION} (R=${HEX_CIRCUMRADIUS}m, Area=${HEX_PLAYABLE_AREA.toFixed(2)}m^2) | Ruleset: ${CURRENT_RULESET_VERSION} (OT @ ${OVERTIME_START_SEC}s, Hard Cap ${MAX_SIM_TICKS * SIM_FIXED_DT}s)`,
+  );
   console.log(`Matches Simulated: ${TOTAL_MATCHES} (${season - 1} full seasons+)`);
   console.log(
     `Rock:     ${wins.rock} wins (${pct(wins.rock)}) | ${avg(elims.rock)} elims/match | ${avg(survivors.rock)} avg survivors | 1st-out: ${firstElimCount.rock} (${pct(firstElimCount.rock)})`,
@@ -2068,6 +2110,7 @@ function testSyntheticDeliberateStallingActivePlayMonitor(): void {
 function testBroadcastAndFanEventOutcomeInvariance(): void {
   const athletes = createInitialAthletes();
   const coaches = createInitialCoaches();
+  const fans = ensurePersistentFans(null, athletes);
 
   // Match A: pure headless simulation
   const base = runHeadlessMatch('INV-BC-1', 1, 1, 1, athletes, coaches, 808999);
@@ -2077,6 +2120,7 @@ function testBroadcastAndFanEventOutcomeInvariance(): void {
   const fanMgr = new FanEventManager({ enabled: true, minIntervalSec: 1 });
   assert.equal(fanMgr.getConfig().psychologicalEffectsEnabled, false);
   assert.equal(fanMgr.getConfig().crowdPenaltiesEnabled, false);
+  assert.equal(fanMgr.getConfig().experimentalCompetitiveSuspensionEnabled, false);
 
   let fanEventsTriggered = 0;
   let lastFanId: string | null = null;
@@ -2084,7 +2128,7 @@ function testBroadcastAndFanEventOutcomeInvariance(): void {
   while (!simB.finished) {
     simB.stepFixed();
     fakeWallMs += 333;
-    const ev = fanMgr.tick(fakeWallMs, {
+    const { fanEvent: ev, disturbance } = fanMgr.tick(fakeWallMs, {
       segment: 'live_match',
       matchClock: simB.clock,
       overtimeActive: simB.overtimeActive,
@@ -2093,11 +2137,21 @@ function testBroadcastAndFanEventOutcomeInvariance(): void {
       refereeActive: false,
       crowdHype: simB.crowdHype,
       leaderFaction: 'rock',
+      fans,
+      matchId: simB.matchId,
     });
     if (ev && ev.id !== lastFanId) {
       lastFanId = ev.id;
       fanEventsTriggered += 1;
       assert.equal(ev.cosmeticOnly, true);
+      assert.equal(ev.pictureInPicture, true, 'Live match Fan Cam must use PiP mode');
+    }
+    if (disturbance) {
+      assert.equal(
+        disturbance.competitiveSuspensionActive,
+        false,
+        'Crowd disturbance must not suspend live match when experimental flag is disabled',
+      );
     }
   }
   const archiveB = simB.buildArchiveRecord(true, ['invariance test']);
@@ -2113,8 +2167,34 @@ function testBroadcastAndFanEventOutcomeInvariance(): void {
   assert.equal(archiveB.mvp.athleteId, base.archive.mvp.athleteId, 'MVP must be bit-identical');
   assert.ok(fanEventsTriggered >= 1, 'Cosmetic fan events should trigger during calm periods');
 
+  // Verify Kiss Cam explicitly produces declines as well as kisses across samples
+  const kissOutcomes = new Set<string>();
+  for (let i = 0; i < 36; i++) {
+    const kc = fanMgr.triggerFeatureEvent(
+      1_700_000_000_000 + i * 5000,
+      {
+        segment: 'from_the_stands_feature',
+        matchClock: 0,
+        overtimeActive: false,
+        aliveCounts: { rock: 11, paper: 11, scissors: 11 },
+        recentEliminationAgeSec: 20,
+        refereeActive: false,
+        crowdHype: 65,
+        leaderFaction: 'paper',
+        fans,
+        matchId: 'KISS-TEST',
+      },
+      'kiss_cam',
+    );
+    if (kc.kissCamOutcome) kissOutcomes.add(kc.kissCamOutcome);
+  }
+  assert.ok(
+    kissOutcomes.has('declined_awkward') || kissOutcomes.has('declined_rival'),
+    `Kiss Cam must allow characters to decline (observed outcomes: ${[...kissOutcomes].join(', ')})`,
+  );
+
   console.log(
-    `[PASS] Test 24: Broadcast mode & Living Crowd cosmetic fan events verified 100% outcome-invariant (winner=${archiveB.winner}, dur=${archiveB.durationSeconds}s, cosmeticEvents=${fanEventsTriggered}).`,
+    `[PASS] Test 24: Broadcast mode, PiP Fan Cam/Kiss Cam (outcomes=${[...kissOutcomes].join('/')}), and cosmetic Crowd Disturbances verified 100% outcome-invariant (winner=${archiveB.winner}, dur=${archiveB.durationSeconds}s, cosmeticEvents=${fanEventsTriggered}).`,
   );
 }
 
@@ -2209,6 +2289,440 @@ async function testExtendedContinuousOperationAndRecovery(): Promise<void> {
   );
 }
 
+async function testOfficialRulesV11AndHistoricalPreservation(): Promise<void> {
+  assert.equal(OVERTIME_START_SEC, 42, 'Official Rules v1.1 must set regulation period to 42s');
+  assert.equal(MAX_SIM_TICKS, 3600, 'Hard limit must remain strictly 120s (3600 ticks @ 30Hz)');
+  assert.equal(CURRENT_RULESET_VERSION, 'v1.1_42s_ot');
+
+  const athletes = createInitialAthletes();
+  const coaches = createInitialCoaches();
+
+  // New match must record v1.1_42s_ot and regulationSeconds: 42
+  const v11Match = runHeadlessMatch('RULES-V11-1', 1, 1, 1, athletes, coaches, 424242);
+  assert.equal(v11Match.archive.rulesetVersion, 'v1.1_42s_ot');
+  assert.equal(v11Match.archive.regulationSeconds, 42);
+
+  // Explicit legacy 36s simulation records v1.0_36s_ot
+  const legacyRun = runHeadlessMatch('RULES-V10-1', 1, 1, 1, athletes, coaches, 424242, undefined, 36);
+  assert.equal(legacyRun.archive.rulesetVersion, 'v1.0_36s_ot');
+  assert.equal(legacyRun.archive.regulationSeconds, 36);
+
+  // Persisted legacy archive missing rulesetVersion normalizes to v1.0_36s_ot without altering winner
+  await leagueDB.resetAll();
+  const leagueState = createInitialLeagueState();
+  const memory = createInitialCommentatorMemory();
+  const fantasy = createInitialFantasyState(athletes);
+  const legacyArchive = {
+    ...legacyRun.archive,
+    id: 'S1-W1-M1-LEGACY',
+    rulesetVersion: undefined,
+    regulationSeconds: undefined,
+  } as unknown as MatchArchiveRecord;
+
+  await leagueDB.saveBundle(leagueState, athletes, memory, fantasy, [
+    legacyArchive,
+    v11Match.archive,
+  ]);
+  const reloaded = await leagueDB.loadAll();
+  assert.ok(reloaded);
+  const recLegacy = reloaded!.matches.find((m) => m.id === 'S1-W1-M1-LEGACY')!;
+  const recV11 = reloaded!.matches.find((m) => m.id === 'RULES-V11-1')!;
+  assert.equal(recLegacy.rulesetVersion, 'v1.0_36s_ot', 'Historical archive must retain v1.0_36s_ot');
+  assert.equal(recLegacy.regulationSeconds, 36);
+  assert.equal(recLegacy.winner, legacyRun.archive.winner);
+  assert.equal(recV11.rulesetVersion, 'v1.1_42s_ot', 'New archive must retain v1.1_42s_ot');
+  assert.equal(recV11.regulationSeconds, 42);
+  await leagueDB.resetAll();
+
+  console.log(
+    '[PASS] Test 26: Official Competition Rules v1.1 (42s regulation / 120s hard limit) and historical v1.0 (36s) archive preservation verified.',
+  );
+}
+
+async function testPersistentFansAndMikeCheckReload(): Promise<void> {
+  await leagueDB.resetAll();
+  const athletes = createInitialAthletes();
+  const coaches = createInitialCoaches();
+  const fans = ensurePersistentFans(null, athletes);
+
+  assert.equal(fans.length, 180, 'Must generate exactly 180 persistent fans (60 per faction)');
+  for (const f of FACTION_LIST) {
+    const count = fans.filter((fan) => fan.faction === f).length;
+    assert.equal(count, 60, `Faction ${f} must have exactly 60 persistent fans`);
+  }
+  const uniqueIds = new Set(fans.map((f) => f.id));
+  assert.equal(uniqueIds.size, 180, 'All 180 fan IDs must be unique');
+  for (const fan of fans) {
+    assert.ok(fan.age >= 21 && fan.age <= 74, `All persistent fans must be adults (21-74), got ${fan.age}`);
+    assert.ok(fan.name.length > 3);
+    assert.ok(fan.favouriteAthleteId.length > 0);
+  }
+
+  // Run one match, update fan attendance, and run Mike Check interviews for all 4 subject types
+  const { archive } = runHeadlessMatch('S1-W1-M1', 1, 1, 1, athletes, coaches, 777888);
+  updatePersistentFansAfterMatch(fans, archive, false);
+
+  const fanInterview = generateMikeCheckInterview(
+    101,
+    archive.id,
+    1,
+    1,
+    fans,
+    coaches,
+    athletes,
+    [archive],
+    'fan',
+  );
+  assert.ok(fanInterview.interviewedFan, 'Fan interview must select a persistent named fan');
+  assert.equal(fanInterview.interview.subjectType, 'fan');
+  assert.ok(fanInterview.interviewedFan!.interviewHistory.length >= 1);
+
+  for (const subj of ['coach', 'eliminated_athlete', 'security'] as const) {
+    const iv = generateMikeCheckInterview(
+      202,
+      archive.id,
+      1,
+      1,
+      fans,
+      coaches,
+      athletes,
+      [archive],
+      subj,
+    );
+    assert.equal(iv.interview.subjectType, subj);
+    assert.ok(iv.lines.length >= 2);
+  }
+
+  // Save & reload through leagueDB and verify exact identity & interview history survival
+  const ls = createInitialLeagueState();
+  const mem = createInitialCommentatorMemory();
+  const fanState = createInitialFantasyState(athletes);
+  await leagueDB.saveBundle(ls, athletes, mem, fanState, [archive], fans);
+  const reloaded = await leagueDB.loadAll();
+  assert.ok(reloaded && reloaded.persistentFans);
+  assert.equal(reloaded!.persistentFans!.length, 180);
+
+  const targetId = fanInterview.interviewedFan!.id;
+  const reloadedFan = reloaded!.persistentFans!.find((f) => f.id === targetId)!;
+  assert.equal(reloadedFan.name, fanInterview.interviewedFan!.name);
+  assert.equal(reloadedFan.matchesAttended, fanInterview.interviewedFan!.matchesAttended);
+  assert.equal(reloadedFan.interviewHistory.length, fanInterview.interviewedFan!.interviewHistory.length);
+  assert.equal(reloadedFan.interviewHistory[0].matchId, archive.id);
+
+  await leagueDB.resetAll();
+  console.log(
+    `[PASS] Test 27: 180 persistent adult fans (60/faction, ages 21-74), Mike Check 4-subject interviews, and reload persistence verified (interviewed=${reloadedFan.name}).`,
+  );
+}
+
+async function testGroundedCommentatorAndPunditMemories(): Promise<void> {
+  await leagueDB.resetAll();
+  const controller = new LeagueController({}, { broadcastMode: true });
+  await controller.initialize();
+
+  // Verify 3 independent aftershow pundits are completely distinct from live booth commentators
+  const boothNames = new Set(['Vance Sterling', 'Dr. Mara Chen', 'Brix Kowalski']);
+  for (const pid of PUNDIT_IDS) {
+    assert.equal(
+      boothNames.has(ALL_BROADCAST_VOICES[pid].name),
+      false,
+      `Aftershow pundit ${pid} must be distinct from live booth commentators`,
+    );
+  }
+  assert.equal(Object.keys(RPSN_PROGRAMMES).length, 5, 'RPSN Programme Director must define all 5 programmes');
+
+  // Commit 6 real matches through controller so individual voice memories accumulate grounded history
+  const committedIds = new Set<string>();
+  for (let i = 0; i < 6; i++) {
+    const ui = controller.getUIState();
+    const mid = createStableMatchId(
+      ui.leagueState.season,
+      ui.leagueState.week,
+      ui.leagueState.matchInWeek,
+    );
+    const { sim, archive } = runHeadlessMatch(
+      mid,
+      ui.leagueState.season,
+      ui.leagueState.week,
+      ui.leagueState.matchInWeek,
+      ui.athletes,
+      ui.leagueState.coaches,
+      555000 + i * 97,
+      ui.leagueState.standings,
+    );
+    const res = controller.commitMatchResults(sim, archive);
+    assert.equal(res.committed, true);
+    committedIds.add(mid);
+  }
+
+  const finalUi = controller.getUIState();
+  const allMem = ensureIndividualMemories(finalUi.memory);
+  const allVoiceIds: Array<CommentatorId | PunditId> = [
+    'vance',
+    'mara',
+    'brix',
+    'gideon',
+    'celeste',
+    'tomas',
+  ];
+
+  // Every single stored memory record across all 6 voices MUST reference an actual committed match ID
+  for (const vid of allVoiceIds) {
+    const vm = allMem[vid];
+    assert.ok(vm.predictions.length > 0 || vm.historicTacticalDecisions.length > 0);
+    for (const p of vm.predictions) {
+      assert.equal(committedIds.has(p.matchId), true, `Fabricated prediction matchId ${p.matchId} in ${vid}`);
+    }
+    for (const m of vm.memorableMatches) {
+      assert.equal(committedIds.has(m.matchId), true, `Fabricated memorable matchId ${m.matchId} in ${vid}`);
+    }
+    for (const td of vm.historicTacticalDecisions) {
+      assert.equal(committedIds.has(td.matchId), true, `Fabricated tactical matchId ${td.matchId} in ${vid}`);
+    }
+    for (const d of vm.previousDisagreements) {
+      assert.equal(committedIds.has(d.matchId), true, `Fabricated disagreement matchId ${d.matchId} in ${vid}`);
+    }
+    // Verify retrieval strictly returns verified snippet or null
+    const snippet = retrieveVerifiedMemorySnippet(finalUi.memory, vid, committedIds);
+    if (snippet) {
+      assert.ok(
+        [...committedIds].some((id) => snippet.includes(id)),
+        `Retrieved memory snippet for ${vid} must reference a real match ID: ${snippet}`,
+      );
+    }
+  }
+
+  // Verify THE FINAL CUT debate & RPSN LEGENDS feature generation from real archive
+  const lastArch = finalUi.matches[0];
+  const debate = generateAftershowDebate(lastArch, finalUi.leagueState.coaches, finalUi.memory);
+  assert.equal(debate.card.punditStances.length, 3);
+  assert.equal(debate.lines.length, 3);
+
+  const legend = generateLegendsFeature(finalUi.athletes, finalUi.memory, 999);
+  assert.ok(legend.feature.athleteId.length > 0);
+  assert.ok(legend.lines.length === 2);
+
+  controller.dispose();
+  await leagueDB.resetAll();
+  console.log(
+    '[PASS] Test 28: Independent commentator & pundit memories (6 voices), THE FINAL CUT debate, and RPSN LEGENDS verified 100% grounded in actual match archives (zero fabricated history).',
+  );
+}
+
+async function testSeasonScheduleMigrationPreservesActiveSeason(): Promise<void> {
+  await leagueDB.resetAll();
+  const controller = new LeagueController({}, { broadcastMode: true, schedulePreset: 'development' });
+  await controller.initialize();
+
+  // Verify all 4 schedule presets match specification
+  assert.equal(SCHEDULE_PRESETS.development.matchesPerSeason, 18);
+  assert.equal(SCHEDULE_PRESETS.standard.matchesPerSeason, 60);
+  assert.equal(SCHEDULE_PRESETS.extended.matchesPerSeason, 300);
+  assert.equal(SCHEDULE_PRESETS.eternal_tv.matchesPerSeason, 600);
+
+  // Play 5 matches of Season 1 (currently locked at Development: 18 matches / 6 weeks)
+  const playN = (n: number, seedBase: number) => {
+    for (let i = 0; i < n; i++) {
+      const ui = controller.getUIState();
+      const mid = createStableMatchId(
+        ui.leagueState.season,
+        ui.leagueState.week,
+        ui.leagueState.matchInWeek,
+      );
+      const { sim, archive } = runHeadlessMatch(
+        mid,
+        ui.leagueState.season,
+        ui.leagueState.week,
+        ui.leagueState.matchInWeek,
+        ui.athletes,
+        ui.leagueState.coaches,
+        seedBase + i * 53,
+        ui.leagueState.standings,
+      );
+      const res = controller.commitMatchResults(sim, archive);
+      assert.equal(res.committed, true);
+    }
+  };
+
+  playN(5, 810000);
+  assert.equal(controller.getUIState().leagueState.season, 1);
+
+  // Switch preset mid-season to Standard (60 matches / 20 weeks)
+  controller.setSchedulePreset('standard');
+  const midTargets = getActiveSeasonTargets(controller.getUIState().leagueState);
+  assert.equal(
+    midTargets.matchesTarget,
+    18,
+    'Switching schedule preset mid-season MUST NOT alter active Season 1 length (18 matches)',
+  );
+
+  // Finish remaining 13 matches of Season 1 -> must roll over cleanly at match 18 to Season 2!
+  playN(13, 820000);
+  const s2State = controller.getUIState().leagueState;
+  assert.equal(s2State.season, 2, 'Season 1 must still end cleanly at match 18');
+  assert.equal(s2State.week, 1);
+  assert.equal(
+    getActiveSeasonTargets(s2State).matchesTarget,
+    60,
+    'Season 2 must lock to the newly configured Standard preset (60 matches / 20 weeks)',
+  );
+  assert.equal(getActiveSeasonTargets(s2State).weeksTarget, 20);
+
+  // Verify Season 2 does NOT prematurely end at 18 matches — stays in Season 2 through match 21!
+  playN(21, 830000);
+  assert.equal(
+    controller.getUIState().leagueState.season,
+    2,
+    'Season 2 (Standard 60-match preset) must remain in Season 2 after 21 matches',
+  );
+
+  controller.dispose();
+  await leagueDB.resetAll();
+  console.log(
+    '[PASS] Test 29: Television schedule migration verified (mid-season preset switch preserved active 18-match Season 1; Season 2 locked cleanly to 60-match Standard schedule).',
+  );
+}
+
+async function testTesseractArchitectureAndOutcomeInvariance(): Promise<void> {
+  // 1. Exact Tesseract 4D projected hypercube topology
+  assert.equal(TESSERACT_VERTICES.length, 16, 'Tesseract must have exactly 16 structural vertices');
+  assert.equal(TESSERACT_EDGES.length, 32, 'Tesseract must have exactly 32 structural edges');
+  assert.equal(TESSERACT_FACES.length, 12, 'Tesseract must have exactly 12 faces (6 outer + 6 inner)');
+
+  const outerEdges = TESSERACT_EDGES.filter((e) => e.kind === 'outer');
+  const innerEdges = TESSERACT_EDGES.filter((e) => e.kind === 'inner');
+  const connectingEdges = TESSERACT_EDGES.filter((e) => e.kind === 'connecting');
+  assert.equal(outerEdges.length, 12, 'Outer cube must have 12 edges');
+  assert.equal(innerEdges.length, 12, 'Inner cube must have 12 edges');
+  assert.equal(connectingEdges.length, 8, 'Must have exactly 8 connecting beams between inner & outer vertices');
+
+  const outerFaces = TESSERACT_FACES.filter((f) => f.cube === 'outer');
+  const innerFaces = TESSERACT_FACES.filter((f) => f.cube === 'inner');
+  assert.equal(outerFaces.length, 6, 'Outer cube must have 6 faces');
+  assert.equal(innerFaces.length, 6, 'Inner cube must have 6 faces');
+
+  // 2. Unobstructed competitive pitch & grandstand bowl clearance
+  TESSERACT_VERTICES.forEach((v, idx) => {
+    const radial = Math.hypot(v.x, v.z);
+    assert.ok(
+      radial > HEX_CIRCUMRADIUS + 30,
+      `Tesseract vertex ${idx} radial distance ${radial.toFixed(2)}m must remain well outside hexagonal pitch (${HEX_CIRCUMRADIUS}m)`,
+    );
+  });
+  assert.ok(
+    TESSERACT_DIMENSIONS.innerHalfXZ > HEX_CIRCUMRADIUS + 14,
+    'Inner cube must frame grandstands cleanly without intersecting the hexagonal pitch',
+  );
+  assert.ok(
+    JUMBOTRON_WORLD_Y >= 30,
+    `Suspended Hypercube Jumbotron (y=${JUMBOTRON_WORLD_Y}m) must remain well clear of live match play`,
+  );
+
+  // 3. Procedural Three.js geometry build, occlusion fading, presets, and full disposal
+  const tesseract = buildTesseractArchitecture(false);
+  const geomCount = tesseract.getGeometryCount();
+  const matCount = tesseract.getMaterialCount();
+  assert.ok(geomCount > 0 && geomCount <= 40, `Expected shared procedural geometries (got ${geomCount})`);
+  assert.ok(matCount > 0 && matCount <= 40, `Expected reusable materials (got ${matCount})`);
+  tesseract.setQualityPreset('low');
+  tesseract.setQualityPreset('medium');
+  tesseract.setQualityPreset('high');
+  tesseract.setReducedEffects(true);
+  tesseract.setReducedEffects(false);
+  tesseract.updateCameraOcclusion(
+    new THREE.Vector3(60, 40, 60),
+    new THREE.Vector3(0, 0, 0),
+    false,
+    0.016,
+  );
+  tesseract.updateCameraOcclusion(
+    new THREE.Vector3(0, 74, 4),
+    new THREE.Vector3(0, 0, 0),
+    true,
+    0.016,
+  );
+  tesseract.dispose();
+
+  // 4. Genuine 4D Hypercube Jumbotron projection math
+  assert.equal(HYPERCUBE_4D_VERTICES.length, 16, '4D hypercube must have 16 vertices');
+  assert.equal(HYPERCUBE_4D_EDGES.length, 32, '4D hypercube must have 32 edges');
+  const projVerts = new Float32Array(16 * 3);
+  const projLines = new Float32Array(32 * 2 * 3);
+  project4DHypercube(0.7, 0.45, 0.25, 0.35, 7.6, projVerts, projLines);
+  let nonZero = 0;
+  for (let i = 0; i < projVerts.length; i++) {
+    assert.ok(Number.isFinite(projVerts[i]), 'Projected 4D vertex coordinate must be finite');
+    if (Math.abs(projVerts[i]) > 0.01) nonZero++;
+  }
+  for (let i = 0; i < projLines.length; i++) {
+    assert.ok(Number.isFinite(projLines[i]), 'Projected 4D edge endpoint coordinate must be finite');
+  }
+  assert.ok(nonZero >= 40, 'Projected 4D hypercube coordinates must span 3D space');
+
+  // 5. All 10 cinematic stadium broadcast camera shots
+  assert.equal(
+    CINEMATIC_CAMERA_SHOTS.length,
+    10,
+    'BroadcastEngine must define all 10 cinematic Tesseract camera sequences',
+  );
+
+  // 6. Venue branding + historical venue name preservation across persistence
+  await leagueDB.resetAll();
+  const athletes = createInitialAthletes();
+  const coaches = createInitialCoaches();
+  const standings = createInitialStandings();
+
+  const runA = runHeadlessMatch('S1-W1-M1', 1, 1, 1, athletes, coaches, 420420, standings);
+  const runB = runHeadlessMatch('S1-W1-M1', 1, 1, 1, athletes, coaches, 420420, standings);
+  assert.equal(runA.archive.venueName, CURRENT_VENUE_NAME, 'New match archives must record The Tesseract');
+  assert.equal(runA.archive.venueName, 'The Tesseract');
+  assert.deepEqual(
+    {
+      winner: runA.archive.winner,
+      durationSeconds: runA.archive.durationSeconds,
+      eliminationsByFaction: runA.archive.eliminationsByFaction,
+      mvpId: runA.archive.mvp.athleteId,
+      finalCounts: runA.archive.finalCounts,
+    },
+    {
+      winner: runB.archive.winner,
+      durationSeconds: runB.archive.durationSeconds,
+      eliminationsByFaction: runB.archive.eliminationsByFaction,
+      mvpId: runB.archive.mvp.athleteId,
+      finalCounts: runB.archive.finalCounts,
+    },
+    'Seeded competitive match outcomes must remain 100% deterministic and unaffected by stadium redesign',
+  );
+
+  // Legacy match archive (missing venueName) must preserve legacy venue name on reload
+  const legacyArchive: MatchArchiveRecord = {
+    ...runA.archive,
+    id: 'LEGACY-S1-W1-M1',
+    rulesetVersion: 'v1.0_36s_ot',
+  };
+  delete legacyArchive.venueName;
+
+  const ls = createInitialLeagueState();
+  const mem = createInitialCommentatorMemory();
+  const fanState = createInitialFantasyState(athletes);
+  await leagueDB.saveBundle(ls, athletes, mem, fanState, [runA.archive, legacyArchive]);
+  const reloaded = await leagueDB.loadAll();
+  assert.ok(reloaded && reloaded.matches.length === 2);
+  const newArch = reloaded!.matches.find((m) => m.id === 'S1-W1-M1')!;
+  const oldArch = reloaded!.matches.find((m) => m.id === 'LEGACY-S1-W1-M1')!;
+  assert.equal(newArch.venueName, CURRENT_VENUE_NAME, 'Current match keeps The Tesseract venue name');
+  assert.equal(
+    oldArch.venueName,
+    LEGACY_VENUE_NAME,
+    'Historical pre-Tesseract archive preserves legacy venue name (The Eternal Colosseum)',
+  );
+
+  await leagueDB.resetAll();
+  console.log(
+    `[PASS] Test 30: The Tesseract architecture verified (16 vertices, 32 edges [12 outer/12 inner/8 connecting], 12 faces, ${geomCount} shared geometries, ${matCount} reusable materials, 4D Jumbotron @ y=${JUMBOTRON_WORLD_Y}m, ${CINEMATIC_CAMERA_SHOTS.length} cinematic shots, historical venue preservation & deterministic outcomes intact).`,
+  );
+}
+
 async function main(): Promise<void> {
   testSixFactionOrderings();
   testSimultaneousThreeWayCollisionAndWipeout();
@@ -2233,6 +2747,11 @@ async function main(): Promise<void> {
   testSyntheticDeliberateStallingActivePlayMonitor();
   testBroadcastAndFanEventOutcomeInvariance();
   await testExtendedContinuousOperationAndRecovery();
+  await testOfficialRulesV11AndHistoricalPreservation();
+  await testPersistentFansAndMikeCheckReload();
+  await testGroundedCommentatorAndPunditMemories();
+  await testSeasonScheduleMigrationPreservesActiveSeason();
+  await testTesseractArchitectureAndOutcomeInvariance();
   run1000MatchStrategicBenchmark();
   console.log('\nALL SIMULATION VERIFICATION TESTS PASSED.');
 }

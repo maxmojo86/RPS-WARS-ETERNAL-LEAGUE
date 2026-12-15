@@ -4,7 +4,11 @@ import {
   FantasyRosterState,
   LeaguePersistentState,
   MatchArchiveRecord,
+  PersistentFan,
 } from '../../types/league';
+import { ensurePersistentFans } from '../broadcast/persistentFans';
+import { ensureIndividualMemories } from '../broadcast/punditEngine';
+import { LEGACY_VENUE_NAME } from '../simulation/arenaGeometry';
 import { normalizeCoachState } from '../simulation/coachAI';
 
 const DB_NAME = 'rps_wars_eternal_league_v1';
@@ -20,6 +24,7 @@ export interface PersistedLeagueBundle {
   matches: MatchArchiveRecord[];
   commentatorMemory: CommentatorMemory;
   fantasyState: FantasyRosterState;
+  persistentFans?: PersistentFan[];
 }
 
 const EMERGENCY_BACKUP_KEY = 'rps_wars_eternal_emergency_backup_v1';
@@ -30,6 +35,7 @@ export interface PersistenceStatus {
   lastError: string | null;
   saveAttempts: number;
   saveFailures: number;
+  estimatedDbSizeKB: number;
 }
 
 class EternalLeagueDB {
@@ -42,6 +48,7 @@ class EternalLeagueDB {
     lastError: null,
     saveAttempts: 0,
     saveFailures: 0,
+    estimatedDbSizeKB: 0,
   };
 
   public getStatus(): PersistenceStatus {
@@ -97,6 +104,7 @@ class EternalLeagueDB {
     commentatorMemory: CommentatorMemory,
     fantasyState: FantasyRosterState,
     recentMatches: MatchArchiveRecord[],
+    persistentFans?: PersistentFan[],
   ): boolean {
     if (typeof window === 'undefined' || !window.localStorage) return false;
     try {
@@ -106,8 +114,11 @@ class EternalLeagueDB {
         commentatorMemory,
         fantasyState,
         matches: recentMatches.slice(0, 24),
+        persistentFans,
       };
-      window.localStorage.setItem(EMERGENCY_BACKUP_KEY, JSON.stringify(compact));
+      const serialized = JSON.stringify(compact);
+      this.status.estimatedDbSizeKB = Number((serialized.length / 1024).toFixed(1));
+      window.localStorage.setItem(EMERGENCY_BACKUP_KEY, serialized);
       return true;
     } catch {
       return false;
@@ -189,6 +200,7 @@ class EternalLeagueDB {
     if (typeof commentatorMemory.allTimeDraws !== 'number') {
       commentatorMemory.allTimeDraws = 0;
     }
+    ensureIndividualMemories(commentatorMemory);
 
     const seenIds = new Set<string>();
     const normalizedMatches: MatchArchiveRecord[] = [];
@@ -196,10 +208,21 @@ class EternalLeagueDB {
       if (!m || !m.id || seenIds.has(m.id)) continue;
       seenIds.add(m.id);
       const isDraw = Boolean(m.isDraw || m.winner === null);
+      // Historical matches without rulesetVersion strictly retain their original v1.0 (36s) ruleset
+      const rulesetVersion = m.rulesetVersion ?? 'v1.0_36s_ot';
+      const regulationSeconds =
+        typeof m.regulationSeconds === 'number'
+          ? m.regulationSeconds
+          : rulesetVersion === 'v1.1_42s_ot'
+            ? 42
+            : 36;
       normalizedMatches.push({
         ...m,
         seed: typeof m.seed === 'number' ? m.seed : 0,
         arenaVersion: m.arenaVersion ?? 'classic_rectangular_v1',
+        venueName: m.venueName ?? LEGACY_VENUE_NAME,
+        rulesetVersion,
+        regulationSeconds,
         isDraw,
         drawReason: m.drawReason ?? (isDraw ? 'arena_wipeout' : null),
         tiedFactions: Array.isArray(m.tiedFactions) ? m.tiedFactions : [],
@@ -207,12 +230,15 @@ class EternalLeagueDB {
     }
     normalizedMatches.sort((a, b) => b.timestamp - a.timestamp);
 
+    const persistentFans = ensurePersistentFans(bundle.persistentFans, athletes);
+
     return {
       leagueState,
       athletes,
       matches: normalizedMatches.slice(0, 120),
       commentatorMemory,
       fantasyState,
+      persistentFans,
     };
   }
 
@@ -220,6 +246,7 @@ class EternalLeagueDB {
     const leagueState = await this.getKV<LeaguePersistentState>('leagueState');
     const commentatorMemory = await this.getKV<CommentatorMemory>('commentatorMemory');
     const fantasyState = await this.getKV<FantasyRosterState>('fantasyState');
+    const persistentFans = await this.getKV<PersistentFan[]>('persistentFans');
 
     const db = await this.open();
     let athletes: AthleteProfile[] = [];
@@ -266,6 +293,7 @@ class EternalLeagueDB {
             matches,
             commentatorMemory,
             fantasyState,
+            persistentFans: persistentFans ?? undefined,
           })
         : null;
 
@@ -299,6 +327,7 @@ class EternalLeagueDB {
     commentatorMemory: CommentatorMemory,
     fantasyState: FantasyRosterState,
     newMatches: MatchArchiveRecord[] = [],
+    persistentFans?: PersistentFan[],
   ): Promise<boolean> {
     const gen = this.resetGeneration;
     this.status.saveAttempts += 1;
@@ -325,6 +354,21 @@ class EternalLeagueDB {
     this.memoryFallback.set('fantasyState', fantasyState);
     this.memoryFallback.set('athletes', athletes);
     this.memoryFallback.set('matches', trimmedMatches);
+    if (persistentFans) {
+      this.memoryFallback.set('persistentFans', persistentFans);
+    }
+
+    // Track approximate persisted bundle size (KB) for long-duration reliability monitoring
+    try {
+      const approxLen =
+        JSON.stringify(stampedLeague).length +
+        JSON.stringify(commentatorMemory).length +
+        JSON.stringify(trimmedMatches.slice(0, 40)).length +
+        (persistentFans ? JSON.stringify(persistentFans).length : 0);
+      this.status.estimatedDbSizeKB = Number((approxLen / 1024).toFixed(1));
+    } catch {
+      // ignore size estimate error
+    }
 
     const db = await this.open();
     if (gen !== this.resetGeneration) return false;
@@ -342,6 +386,9 @@ class EternalLeagueDB {
             kv.put(stampedLeague, 'leagueState');
             kv.put(commentatorMemory, 'commentatorMemory');
             kv.put(fantasyState, 'fantasyState');
+            if (persistentFans) {
+              kv.put(persistentFans, 'persistentFans');
+            }
 
             const athleteStore = tx.objectStore(STORE_ATHLETES);
             for (const a of athletes) {
@@ -377,6 +424,7 @@ class EternalLeagueDB {
       commentatorMemory,
       fantasyState,
       trimmedMatches,
+      persistentFans,
     );
 
     if (idbOk) {
@@ -402,6 +450,16 @@ class EternalLeagueDB {
 
   public async saveFantasyOnly(fantasyState: FantasyRosterState): Promise<void> {
     await this.putKV('fantasyState', fantasyState);
+  }
+
+  public async exportLeagueRecordsJSON(): Promise<string> {
+    const bundle = await this.loadAll();
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      network: 'RPSN Eternal League Archive',
+      bundle,
+    };
+    return JSON.stringify(payload, null, 2);
   }
 
   public async resetAll(): Promise<void> {

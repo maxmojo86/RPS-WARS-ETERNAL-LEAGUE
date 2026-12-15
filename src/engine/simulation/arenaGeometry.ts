@@ -67,6 +67,8 @@ export interface OvertimeHexState {
 
 export const CURRENT_ARENA_VERSION: ArenaVersion = 'hexagonal_v1';
 export const CLASSIC_ARENA_VERSION: ArenaVersion = 'classic_rectangular_v1';
+export const CURRENT_VENUE_NAME = 'The Tesseract';
+export const LEGACY_VENUE_NAME = 'The Eternal Colosseum';
 
 export const SQRT3 = Math.sqrt(3);
 export const SQRT3_OVER_2 = SQRT3 / 2;

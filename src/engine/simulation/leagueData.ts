@@ -466,6 +466,9 @@ export function createInitialLeagueState(): LeaguePersistentState {
     week: 1,
     matchInWeek: 1,
     totalMatchesCompleted: 0,
+    schedulePreset: 'development',
+    currentSeasonMatchesTarget: WEEKS_PER_SEASON * MATCHES_PER_WEEK,
+    currentSeasonWeeksTarget: WEEKS_PER_SEASON,
     standings: createInitialStandings(),
     coaches: createInitialCoaches(),
     lastSavedAt: Date.now(),
@@ -518,7 +521,9 @@ export function buildUpcomingSchedule(
   week: number,
   matchInWeek: number,
   count = 5,
+  weeksPerSeason = WEEKS_PER_SEASON,
 ): ScheduledMatch[] {
+  const safeWeeks = Math.max(1, weeksPerSeason);
   const out: ScheduledMatch[] = [];
   let s = season;
   let w = week;
@@ -526,9 +531,9 @@ export function buildUpcomingSchedule(
 
   for (let i = 0; i < count; i++) {
     let stakes = 'Regular League Fixture';
-    if (w === WEEKS_PER_SEASON && m === MATCHES_PER_WEEK) {
+    if (w === safeWeeks && m === MATCHES_PER_WEEK) {
       stakes = `Season ${s} Championship Finale`;
-    } else if (w === WEEKS_PER_SEASON) {
+    } else if (w === safeWeeks) {
       stakes = 'Championship Week Contender Clash';
     } else if (m === MATCHES_PER_WEEK) {
       stakes = `Week ${w} Prime-Time Main Event`;
@@ -548,7 +553,7 @@ export function buildUpcomingSchedule(
     if (m > MATCHES_PER_WEEK) {
       m = 1;
       w += 1;
-      if (w > WEEKS_PER_SEASON) {
+      if (w > safeWeeks) {
         w = 1;
         s += 1;
       }

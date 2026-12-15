@@ -1,9 +1,11 @@
-import { CommentaryLine, CommentatorId } from '../../types/league';
+import { BroadcastSpeakerId, CommentaryLine, CommentatorId } from '../../types/league';
+import { ALL_BROADCAST_VOICES } from '../broadcast/punditEngine';
 import { COMMENTATORS } from './types';
 
 export interface SpeechCallbacks {
   onStart?: (speaker: CommentatorId, line: CommentaryLine) => void;
   onEnd?: (speaker: CommentatorId, line: CommentaryLine) => void;
+  onFailure?: (reason: string) => void;
 }
 
 export interface SpeechEnqueueOptions {
@@ -58,6 +60,7 @@ export function defaultEstimateSpeechMs(line: CommentaryLine): number {
  */
 export class SpeechManager {
   private enabled = false; // User toggles audio on (browser autoplay policy friendly)
+  private volume = 0.92;   // Independent operator commentary volume (0..1)
   private speaking = false;
   private queue: QueuedSpeechItem[] = [];
   private voices: SpeechSynthesisVoice[] = [];
@@ -104,6 +107,14 @@ export class SpeechManager {
 
   public isEnabled(): boolean {
     return this.enabled;
+  }
+
+  public setVolume(volume0to1: number): void {
+    this.volume = Math.max(0, Math.min(1, volume0to1));
+  }
+
+  public getVolume(): number {
+    return this.volume;
   }
 
   public isSpeaking(): boolean {
@@ -315,14 +326,14 @@ export class SpeechManager {
     }
   }
 
-  private pickVoiceFor(speaker: CommentatorId): SpeechSynthesisVoice | null {
+  private pickVoiceFor(voiceId: BroadcastSpeakerId): SpeechSynthesisVoice | null {
     if (this.voices.length === 0) return null;
     const enVoices = this.voices.filter((v) =>
       v.lang.toLowerCase().startsWith('en'),
     );
     const pool = enVoices.length > 0 ? enVoices : this.voices;
 
-    if (speaker === 'mara') {
+    if (voiceId === 'mara' || voiceId === 'celeste') {
       const female = pool.find((v) =>
         /samantha|victoria|karen|moira|zira|google us english|female/i.test(
           v.name,
@@ -331,12 +342,15 @@ export class SpeechManager {
       if (female) return female;
       return pool[Math.min(1, pool.length - 1)];
     }
-    if (speaker === 'brix') {
+    if (voiceId === 'brix' || voiceId === 'gideon') {
       const deep = pool.find((v) =>
         /daniel|alex|david|fred|arthur|male/i.test(v.name),
       );
       if (deep) return deep;
       return pool[Math.min(2, pool.length - 1)];
+    }
+    if (voiceId === 'mike' || voiceId === 'tomas') {
+      return pool[Math.min(3, pool.length - 1)] ?? pool[0];
     }
     return pool[0];
   }
@@ -429,15 +443,16 @@ export class SpeechManager {
       'speechSynthesis' in window &&
       typeof SpeechSynthesisUtterance !== 'undefined';
 
-    if (canSpeak) {
+    if (canSpeak && this.volume > 0.01) {
       try {
-        const meta = COMMENTATORS[next.speaker];
+        const voiceKey: BroadcastSpeakerId = next.voiceId ?? next.speaker;
+        const meta = ALL_BROADCAST_VOICES[voiceKey] ?? COMMENTATORS[next.speaker];
         const utter = new SpeechSynthesisUtterance(next.text);
-        const voice = this.pickVoiceFor(next.speaker);
+        const voice = this.pickVoiceFor(voiceKey);
         if (voice) utter.voice = voice;
         utter.pitch = meta.voicePitch;
         utter.rate = meta.voiceRate;
-        utter.volume = 0.92;
+        utter.volume = this.volume;
 
         this.activeUtterance = utter;
         this.currentUsingTTS = true;
@@ -461,6 +476,7 @@ export class SpeechManager {
           ) {
             return;
           }
+          this.callbacks.onFailure?.('Web SpeechSynthesis utterance error; fell back to visual timer');
           // Speech synthesis failed: preserve subtitle and complete turn via visual timeout fallback
           this.currentUsingTTS = false;
           if (this.activeUtterance === utter) {
@@ -484,11 +500,13 @@ export class SpeechManager {
           if (itemSession !== this.sessionId || itemId !== this.activeItemId) {
             return;
           }
+          this.callbacks.onFailure?.('SpeechSynthesis silent stall watchdog triggered');
           this.detachAndCancelUtterance();
           this.completeCurrentItem(itemSession, itemId);
         }, estimatedMs + this.watchdogBufferMs);
         return;
       } catch {
+        this.callbacks.onFailure?.('Synchronous SpeechSynthesis.speak exception');
         // Synchronous speechSynthesis.speak failure: fall back to visual timer
         this.currentUsingTTS = false;
         this.activeUtterance = null;

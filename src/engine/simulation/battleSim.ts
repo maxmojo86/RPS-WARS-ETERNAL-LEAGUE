@@ -14,6 +14,7 @@ import {
   MatchArchiveRecord,
   MatchStrategicTelemetry,
   RefereeEvent,
+  RulesetVersion,
   StrategicDoctrineId,
   StrategicEvent,
 } from '../../types/league';
@@ -26,6 +27,7 @@ import {
   closestPointInHexagon,
   computeHexBoundaryAvoidance,
   CURRENT_ARENA_VERSION,
+  CURRENT_VENUE_NAME,
   FACTION_SECTORS,
   getOvertimeHexState,
   HEX_AVOIDANCE_MARGIN,
@@ -51,7 +53,8 @@ import { hashSeed, hashToUnitFloat } from './prng';
 export const SIM_FIXED_DT = 1 / 30; // Authoritative 30Hz simulation timestep
 export const MAX_SIM_TICKS = 3600; // 120 seconds maximum duration before explicit stalemate draw
 export const ELIM_RADIUS = 1.48;
-export const OVERTIME_START_SEC = 36;
+export const CURRENT_RULESET_VERSION: RulesetVersion = 'v1.1_42s_ot';
+export const OVERTIME_START_SEC = 42; // Official Competition Rules v1.1 (42s regulation, 120s hard cap)
 const COACH_EVAL_INTERVAL_TICKS = 15; // 2Hz strategic reassessment (+ immediate on wipeout/elim triggers)
 
 export function getFormationLocalOffset(
@@ -2580,10 +2583,16 @@ export class BattleSimulation {
       headline = `${winMeta.teamName} Claim S${this.season} W${this.week} Victory Behind ${mvp.name}'s ${mvp.eliminations}-Elimination Showcase`;
     }
 
+    const rulesetVersion: RulesetVersion =
+      this.overtimeStartSec === 36 ? 'v1.0_36s_ot' : CURRENT_RULESET_VERSION;
+
     return {
       id: this.matchId,
       seed: this.seed,
       arenaVersion: this.arenaVersion,
+      venueName: CURRENT_VENUE_NAME,
+      rulesetVersion,
+      regulationSeconds: this.overtimeStartSec,
       season: this.season,
       week: this.week,
       matchInWeek: this.matchInWeek,

@@ -10,28 +10,76 @@ interface PerformanceMemoryLike {
 }
 
 /**
- * Operator-facing runtime health & fault-recovery tracker for 24/7 RPSN broadcasting.
- * Hidden from viewers by default; surfaced only in the Operator Diagnostics modal.
+ * Operator-facing runtime health, long-duration reliability, and fault-recovery tracker
+ * for autonomous 24/7 RPSN broadcasting.
+ * Hidden from viewers by default; surfaced only in the Operator Diagnostics console.
  */
 export class BroadcastHealthMonitor {
   private readonly startedAt = Date.now();
   private fpsSamples: number[] = [];
   private targetFps = 60;
+  private droppedFrames = 0;
+
   private webglContextHealthy = true;
   private webglContextLosses = 0;
+  private gpuGeometries = 0;
+  private gpuTextures = 0;
+  private initialGpuGeometries: number | null = null;
+  private initialGpuTextures: number | null = null;
+
   private simulationHealthy = true;
   private lastSimStepAt = Date.now();
   private commentaryHealthy = true;
   private commentaryRecoveries = 0;
+  private speechQueueFailures = 0;
+
   private persistenceHealthy = true;
   private lastSuccessfulSaveAt: number | null = null;
   private persistenceBackend: 'indexeddb' | 'localstorage_backup' | 'memory' = 'indexeddb';
+  private saveFailures = 0;
+  private unexpectedResets = 0;
   private duplicateCommitsPrevented = 0;
+  private archivedMatchesCount = 0;
+  private estimatedDbSizeKB = 0;
+
+  private memoryInitialMB: number | null = null;
+
+  // Strictly separated time domains
+  private competitiveSimSecondsTotal = 0;
+  private presentationSecondsTotal = 0;
+
+  private externalStreamConfirmed = false;
+  private reliabilityTestMode = false;
+
   private incidents: RecoveryIncident[] = [];
   private incidentCounter = 0;
 
+  constructor() {
+    this.memoryInitialMB = this.readHeapMB().used;
+  }
+
+  private readHeapMB(): { used: number | null; limit: number | null } {
+    if (typeof performance === 'undefined') return { used: null, limit: null };
+    const perfMem = (performance as unknown as { memory?: PerformanceMemoryLike }).memory;
+    if (perfMem && typeof perfMem.usedJSHeapSize === 'number') {
+      return {
+        used: Number((perfMem.usedJSHeapSize / (1024 * 1024)).toFixed(2)),
+        limit: Number((perfMem.jsHeapSizeLimit / (1024 * 1024)).toFixed(1)),
+      };
+    }
+    return { used: null, limit: null };
+  }
+
   public setTargetFps(fps: number): void {
     this.targetFps = fps;
+  }
+
+  public setExternalStreamConfirmed(confirmed: boolean): void {
+    this.externalStreamConfirmed = confirmed;
+  }
+
+  public setReliabilityTestMode(enabled: boolean): void {
+    this.reliabilityTestMode = enabled;
   }
 
   public recordFrameDelta(deltaMs: number): void {
@@ -41,11 +89,33 @@ export class BroadcastHealthMonitor {
     if (this.fpsSamples.length > 45) {
       this.fpsSamples.shift();
     }
+    const expectedMs = 1000 / Math.max(15, this.targetFps);
+    if (deltaMs > expectedMs * 1.85) {
+      this.droppedFrames += Math.max(1, Math.floor(deltaMs / expectedMs) - 1);
+    }
   }
 
-  public recordSimStep(): void {
+  public recordGpuMemory(geometries: number, textures: number): void {
+    if (this.initialGpuGeometries === null) {
+      this.initialGpuGeometries = geometries;
+    }
+    if (this.initialGpuTextures === null) {
+      this.initialGpuTextures = textures;
+    }
+    this.gpuGeometries = geometries;
+    this.gpuTextures = textures;
+  }
+
+  public recordSimStep(simDeltaSec = 0): void {
     this.lastSimStepAt = Date.now();
     this.simulationHealthy = true;
+    this.competitiveSimSecondsTotal += simDeltaSec;
+  }
+
+  public recordPresentationTime(deltaSec: number): void {
+    if (deltaSec > 0 && deltaSec < 2) {
+      this.presentationSecondsTotal += deltaSec;
+    }
   }
 
   public markSimulationDegraded(detail: string): void {
@@ -75,6 +145,12 @@ export class BroadcastHealthMonitor {
   public recordCommentaryFailure(detail: string): void {
     this.commentaryHealthy = false;
     this.commentaryRecoveries += 1;
+    this.speechQueueFailures += 1;
+    this.recordIncident('commentary_failure', detail, true);
+  }
+
+  public recordSpeechQueueFailure(detail: string): void {
+    this.speechQueueFailures += 1;
     this.recordIncident('commentary_failure', detail, true);
   }
 
@@ -87,10 +163,16 @@ export class BroadcastHealthMonitor {
     lastSavedAt: number | null,
     backend: 'indexeddb' | 'localstorage_backup' | 'memory',
     errorMsg: string | null,
+    saveFailures = 0,
+    archivedMatchesCount = 0,
+    estimatedDbSizeKB = 0,
   ): void {
     this.persistenceHealthy = ok && backend !== 'memory';
     this.lastSuccessfulSaveAt = lastSavedAt;
     this.persistenceBackend = backend;
+    this.saveFailures = Math.max(this.saveFailures, saveFailures);
+    this.archivedMatchesCount = archivedMatchesCount;
+    this.estimatedDbSizeKB = estimatedDbSizeKB;
     if (!ok || errorMsg) {
       this.recordIncident(
         'persistence_failure',
@@ -98,6 +180,11 @@ export class BroadcastHealthMonitor {
         ok,
       );
     }
+  }
+
+  public recordUnexpectedReset(detail: string): void {
+    this.unexpectedResets += 1;
+    this.recordIncident('emergency_recovery', detail, true);
   }
 
   public recordDuplicateCommitPrevented(matchId: string): void {
@@ -138,34 +225,59 @@ export class BroadcastHealthMonitor {
   }
 
   public getSnapshot(completedMatches: number): SystemDiagnosticsSnapshot {
-    let memoryUsedMB: number | null = null;
-    let memoryLimitMB: number | null = null;
-    if (typeof performance !== 'undefined') {
-      const perfMem = (performance as unknown as { memory?: PerformanceMemoryLike }).memory;
-      if (perfMem && typeof perfMem.usedJSHeapSize === 'number') {
-        memoryUsedMB = Number((perfMem.usedJSHeapSize / (1024 * 1024)).toFixed(1));
-        memoryLimitMB = Number((perfMem.jsHeapSizeLimit / (1024 * 1024)).toFixed(1));
-      }
+    const mem = this.readHeapMB();
+    if (this.memoryInitialMB === null && mem.used !== null) {
+      this.memoryInitialMB = mem.used;
     }
+    const memoryGrowthMB =
+      mem.used !== null && this.memoryInitialMB !== null
+        ? Number((mem.used - this.memoryInitialMB).toFixed(2))
+        : null;
+    const uptimeSeconds = Math.floor((Date.now() - this.startedAt) / 1000);
 
     return {
       startedAt: this.startedAt,
-      uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
+      uptimeSeconds,
       completedMatches,
       fps: this.getAverageFps(),
       targetFps: this.targetFps,
+      droppedFrames: this.droppedFrames,
       webglContextHealthy: this.webglContextHealthy,
       webglContextLosses: this.webglContextLosses,
+      gpuGeometries: this.gpuGeometries,
+      gpuTextures: this.gpuTextures,
+      gpuGeometriesDelta:
+        this.initialGpuGeometries !== null
+          ? this.gpuGeometries - this.initialGpuGeometries
+          : 0,
+      gpuTexturesDelta:
+        this.initialGpuTextures !== null
+          ? this.gpuTextures - this.initialGpuTextures
+          : 0,
       simulationHealthy: this.simulationHealthy,
       lastSimStepAt: this.lastSimStepAt,
       commentaryHealthy: this.commentaryHealthy,
       commentaryRecoveries: this.commentaryRecoveries,
+      speechQueueFailures: this.speechQueueFailures,
       persistenceHealthy: this.persistenceHealthy,
       lastSuccessfulSaveAt: this.lastSuccessfulSaveAt,
       persistenceBackend: this.persistenceBackend,
+      saveFailures: this.saveFailures,
+      unexpectedResets: this.unexpectedResets,
       duplicateCommitsPrevented: this.duplicateCommitsPrevented,
-      memoryUsedMB,
-      memoryLimitMB,
+      archivedMatchesCount: this.archivedMatchesCount,
+      estimatedDbSizeKB: this.estimatedDbSizeKB,
+      memoryUsedMB: mem.used,
+      memoryInitialMB: this.memoryInitialMB,
+      memoryGrowthMB,
+      memoryLimitMB: mem.limit,
+      competitiveSimSecondsTotal: Number(this.competitiveSimSecondsTotal.toFixed(1)),
+      presentationSecondsTotal: Number(this.presentationSecondsTotal.toFixed(1)),
+      realWorldBroadcastSeconds: uptimeSeconds,
+      streamStatus: this.externalStreamConfirmed
+        ? 'external_stream_confirmed'
+        : 'local_simulation_only',
+      reliabilityTestMode: this.reliabilityTestMode,
       incidents: this.incidents.map((i) => ({ ...i })),
     };
   }

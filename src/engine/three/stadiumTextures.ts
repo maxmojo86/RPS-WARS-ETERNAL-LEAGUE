@@ -249,25 +249,57 @@ export function createTurfTexture(maxAnisotropy: number): THREE.CanvasTexture {
     ctx.stroke();
   }
 
-  // 3. Concentric hexagonal tactical distance lines
+  // 3. Threefold-Symmetric Projected Hypercube (Tesseract) Geometric Field Markings
   ctx.save();
-  ctx.strokeStyle = 'rgba(241, 245, 249, 0.24)';
-  ctx.lineWidth = 0.14 * worldToPx;
-  ctx.setLineDash([0.85 * worldToPx, 0.65 * worldToPx]);
-  drawHexPath(ctx, HEX_CIRCUMRADIUS * 0.74, toCanvas);
+  // Outer projected hypercube nested hexagon ring
+  ctx.strokeStyle = 'rgba(241, 245, 249, 0.34)';
+  ctx.lineWidth = 0.17 * worldToPx;
+  ctx.setLineDash([]);
+  drawHexPath(ctx, HEX_CIRCUMRADIUS * 0.76, toCanvas);
   ctx.stroke();
 
-  ctx.strokeStyle = 'rgba(241, 245, 249, 0.30)';
-  ctx.lineWidth = 0.15 * worldToPx;
-  ctx.setLineDash([]);
-  drawHexPath(ctx, HEX_CIRCUMRADIUS * 0.45, toCanvas);
+  // Inner projected cube ring
+  ctx.strokeStyle = 'rgba(224, 242, 254, 0.42)';
+  ctx.lineWidth = 0.18 * worldToPx;
+  drawHexPath(ctx, HEX_CIRCUMRADIUS * 0.44, toCanvas);
   ctx.stroke();
+
+  // Connecting diagonal projection lines linking outer hex vertices to inner hex ring
+  // (reproduces an isometric projected 4D hypercube in exact 3-fold symmetry)
+  ctx.strokeStyle = 'rgba(241, 245, 249, 0.30)';
+  ctx.lineWidth = 0.14 * worldToPx;
+  for (let k = 0; k < 6; k++) {
+    const vOuter = HEX_VERTICES[k];
+    const pOut = toCanvas(vOuter.x * 0.76, vOuter.z * 0.76);
+    const pIn = toCanvas(vOuter.x * 0.44, vOuter.z * 0.44);
+    ctx.beginPath();
+    ctx.moveTo(pOut.x, pOut.y);
+    ctx.lineTo(pIn.x, pIn.y);
+    ctx.stroke();
+  }
+
+  // Inscribed threefold hypercube projection chords connecting alternating outer vertices (0-2-4 and 1-3-5)
+  ctx.strokeStyle = 'rgba(226, 232, 240, 0.16)';
+  ctx.lineWidth = 0.12 * worldToPx;
+  ctx.setLineDash([0.7 * worldToPx, 0.55 * worldToPx]);
+  for (const offset of [0, 1]) {
+    ctx.beginPath();
+    for (let step = 0; step <= 3; step++) {
+      const v = HEX_VERTICES[(offset + step * 2) % 6];
+      const pt = toCanvas(v.x * 0.76, v.z * 0.76);
+      if (step === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    }
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
   ctx.restore();
 
   // 4. Three radial sector dividing lines (center circle -> vertices 1, 3, 5)
+  //    plus three subtle radial hypercube spine lines (center circle -> apex vertices 0, 2, 4)
   const centerCircleR = 4.65;
-  ctx.strokeStyle = 'rgba(248, 250, 252, 0.78)';
-  ctx.lineWidth = 0.2 * worldToPx;
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.80)';
+  ctx.lineWidth = 0.21 * worldToPx;
   for (const vIdx of SECTOR_DIVIDER_VERTEX_INDICES) {
     const v = HEX_VERTICES[vIdx];
     const len = Math.hypot(v.x, v.z) || 1;
@@ -275,6 +307,19 @@ export function createTurfTexture(maxAnisotropy: number): THREE.CanvasTexture {
     const startZ = (v.z / len) * centerCircleR;
     const pStart = toCanvas(startX, startZ);
     const pEnd = toCanvas(v.x, v.z);
+    ctx.beginPath();
+    ctx.moveTo(pStart.x, pStart.y);
+    ctx.lineTo(pEnd.x, pEnd.y);
+    ctx.stroke();
+  }
+
+  ctx.strokeStyle = 'rgba(224, 242, 254, 0.24)';
+  ctx.lineWidth = 0.13 * worldToPx;
+  for (const vIdx of [0, 2, 4]) {
+    const v = HEX_VERTICES[vIdx];
+    const len = Math.hypot(v.x, v.z) || 1;
+    const pStart = toCanvas((v.x / len) * centerCircleR, (v.z / len) * centerCircleR);
+    const pEnd = toCanvas(v.x * 0.44, v.z * 0.44);
     ctx.beginPath();
     ctx.moveTo(pStart.x, pStart.y);
     ctx.lineTo(pEnd.x, pEnd.y);
@@ -371,25 +416,65 @@ export function createTurfTexture(maxAnisotropy: number): THREE.CanvasTexture {
   ctx.strokeStyle = 'rgba(248, 250, 252, 0.36)';
   ctx.lineWidth = 0.12 * worldToPx;
   ctx.beginPath();
-  ctx.arc(center.x, center.y, (centerCircleR - 1.1) * worldToPx, 0, Math.PI * 2);
+  ctx.arc(center.x, center.y, (centerCircleR - 1.05) * worldToPx, 0, Math.PI * 2);
   ctx.stroke();
 
-  // RPS WARS center pitch typography
+  // Projected Tesseract Center Emblem (isometric nested 4D hypercube geometry)
   ctx.save();
+  const outerEmbR = 2.75 * worldToPx;
+  const innerEmbR = 1.42 * worldToPx;
+  const drawIsoHex = (r: number) => {
+    ctx.beginPath();
+    for (let k = 0; k < 6; k++) {
+      const th = -Math.PI / 2 + (k * Math.PI) / 3;
+      const px = center.x + Math.cos(th) * r;
+      const py = center.y + Math.sin(th) * r;
+      if (k === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.stroke();
+  };
+
+  // Outer hypercube hexagon
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.88)';
+  ctx.lineWidth = 0.18 * worldToPx;
+  drawIsoHex(outerEmbR);
+
+  // Inner hypercube hexagon
+  ctx.strokeStyle = 'rgba(125, 211, 252, 0.92)';
+  ctx.lineWidth = 0.16 * worldToPx;
+  drawIsoHex(innerEmbR);
+
+  // 6 connecting struts linking outer & inner hexagons + 3 isometric cube Y-axes
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.78)';
+  ctx.lineWidth = 0.13 * worldToPx;
+  for (let k = 0; k < 6; k++) {
+    const th = -Math.PI / 2 + (k * Math.PI) / 3;
+    ctx.beginPath();
+    ctx.moveTo(center.x + Math.cos(th) * outerEmbR, center.y + Math.sin(th) * outerEmbR);
+    ctx.lineTo(center.x + Math.cos(th) * innerEmbR, center.y + Math.sin(th) * innerEmbR);
+    ctx.stroke();
+    if (k % 2 === 0) {
+      ctx.beginPath();
+      ctx.moveTo(center.x, center.y);
+      ctx.lineTo(center.x + Math.cos(th) * innerEmbR, center.y + Math.sin(th) * innerEmbR);
+      ctx.stroke();
+    }
+  }
+
+  // Crisp venue monogram inside center circle
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(248, 250, 252, 0.88)';
-  ctx.font = `800 ${Math.round(1.22 * worldToPx)}px "Barlow Condensed", sans-serif`;
-  ctx.fillText('RPS WARS', center.x, center.y - 0.82 * worldToPx);
-  ctx.fillStyle = 'rgba(226, 232, 240, 0.65)';
-  ctx.font = `700 ${Math.round(0.56 * worldToPx)}px "Barlow Condensed", sans-serif`;
-  ctx.fillText('ETERNAL LEAGUE', center.x, center.y + 0.92 * worldToPx);
+  ctx.fillStyle = 'rgba(248, 250, 252, 0.86)';
+  ctx.font = `800 ${Math.round(0.62 * worldToPx)}px "Barlow Condensed", sans-serif`;
+  ctx.fillText('THE TESSERACT', center.x, center.y + 3.12 * worldToPx);
   ctx.restore();
 
   // Center spot
   ctx.fillStyle = '#F8FAFC';
   ctx.beginPath();
-  ctx.arc(center.x, center.y, 0.32 * worldToPx, 0, Math.PI * 2);
+  ctx.arc(center.x, center.y, 0.34 * worldToPx, 0, Math.PI * 2);
   ctx.fill();
 
   ctx.restore(); // End interior hexagon clip
@@ -475,7 +560,7 @@ export class DynamicRibbonBoard {
 
     if (phase === 'post_match' && (isDraw || winner === null)) {
       ctx.fillStyle = '#E2E8F0';
-      ctx.fillText('OFFICIAL DRAW · POINTS SPLIT', 28, 66);
+      ctx.fillText('THE TESSERACT · OFFICIAL DRAW', 28, 66);
       ctx.fillStyle = '#94A3B8';
       ctx.fillText(`SEASON ${season} WEEK ${week} FINAL`, 590, 66);
     } else if (phase === 'post_match' && winner) {
@@ -486,18 +571,18 @@ export class DynamicRibbonBoard {
         66,
       );
       ctx.fillStyle = '#F8FAFC';
-      ctx.fillText(`SEASON ${season} WEEK ${week} FINAL`, 590, 66);
+      ctx.fillText(`THE TESSERACT · S${season} W${week}`, 590, 66);
     } else {
-      ctx.fillStyle = '#E2E8F0';
-      ctx.fillText(`RPS WARS · S${season} W${week}`, 24, 66);
+      ctx.fillStyle = '#38BDF8';
+      ctx.fillText(`THE TESSERACT · S${season} W${week}`, 24, 66);
 
       // Faction live counts
       ctx.fillStyle = FACTIONS.rock.primaryHex;
-      ctx.fillText(`RCK ${counts.rock}`, 420, 66);
+      ctx.fillText(`RCK ${counts.rock}`, 460, 66);
       ctx.fillStyle = FACTIONS.paper.primaryHex;
-      ctx.fillText(`PAP ${counts.paper}`, 620, 66);
+      ctx.fillText(`PAP ${counts.paper}`, 650, 66);
       ctx.fillStyle = FACTIONS.scissors.primaryHex;
-      ctx.fillText(`SCI ${counts.scissors}`, 820, 66);
+      ctx.fillText(`SCI ${counts.scissors}`, 835, 66);
     }
 
     this.texture.needsUpdate = true;
@@ -526,10 +611,10 @@ export function createDeskLogoTexture(maxAnisotropy: number): THREE.CanvasTextur
   ctx.fillRect(0, 118, 512, 10);
 
   ctx.fillStyle = '#F8FAFC';
-  ctx.font = '800 50px "Barlow Condensed", sans-serif';
+  ctx.font = '800 48px "Barlow Condensed", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText('ESN · ETERNAL LEAGUE', 256, 66);
+  ctx.fillText('RPSN · THE TESSERACT', 256, 66);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;

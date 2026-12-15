@@ -15,7 +15,12 @@ import {
 } from './engine/LeagueController';
 import { FACTIONS } from './engine/simulation/leagueData';
 import { BroadcastEngine } from './engine/three/BroadcastEngine';
-import { BroadcastConfig, CameraMode } from './types/league';
+import {
+  BroadcastConfig,
+  BroadcastQualityId,
+  CameraMode,
+  SchedulePresetId,
+} from './types/league';
 
 function parseBroadcastUrlConfig(): Partial<BroadcastConfig> {
   if (typeof window === 'undefined') return {};
@@ -34,6 +39,32 @@ function parseBroadcastUrlConfig(): Partial<BroadcastConfig> {
   const creatorSupportUrl = params.get('support') ?? '';
   const creatorSupportLabel =
     params.get('supportLabel') ?? DEFAULT_BROADCAST_CONFIG.creatorSupportLabel;
+  const schedParam = params.get('schedule');
+  const schedulePreset: SchedulePresetId =
+    schedParam === 'development' ||
+    schedParam === 'standard' ||
+    schedParam === 'extended' ||
+    schedParam === 'eternal_tv'
+      ? schedParam
+      : DEFAULT_BROADCAST_CONFIG.schedulePreset;
+  const qualParam = params.get('quality');
+  const broadcastQuality: BroadcastQualityId =
+    qualParam === 'low' || qualParam === 'medium' || qualParam === 'high'
+      ? qualParam
+      : DEFAULT_BROADCAST_CONFIG.broadcastQuality;
+  const reliabilityTestMode =
+    params.get('reliability') === 'true' || params.get('reliability') === '1';
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const reducedMotionParam = params.get('reducedMotion');
+  const reducedMotion =
+    reducedMotionParam !== null
+      ? reducedMotionParam === 'true' || reducedMotionParam === '1'
+      : prefersReducedMotion;
+  const reducedEffects =
+    params.get('reducedEffects') === 'true' || params.get('reducedEffects') === '1';
 
   return {
     broadcastMode,
@@ -41,6 +72,11 @@ function parseBroadcastUrlConfig(): Partial<BroadcastConfig> {
     targetFps,
     creatorSupportUrl,
     creatorSupportLabel,
+    schedulePreset,
+    broadcastQuality,
+    reliabilityTestMode,
+    reducedMotion,
+    reducedEffects,
   };
 }
 
@@ -79,12 +115,24 @@ function AppContent() {
       },
     );
     engine.setTargetFps(initialConfig.targetFps ?? 60);
+    if (initialConfig.broadcastQuality) {
+      engine.setBroadcastQuality(initialConfig.broadcastQuality);
+    }
+    engine.setAccessibility(
+      Boolean(initialConfig.reducedMotion),
+      Boolean(initialConfig.reducedEffects),
+    );
     engineRef.current = engine;
 
     const unsub = controller.subscribe((nextState) => {
       setUiState(nextState);
       engine.setFantasyIds(nextState.fantasy.rosterIds);
       engine.setTargetFps(nextState.broadcastConfig.targetFps);
+      engine.setBroadcastQuality(nextState.broadcastConfig.broadcastQuality);
+      engine.setAccessibility(
+        nextState.broadcastConfig.reducedMotion,
+        nextState.broadcastConfig.reducedEffects,
+      );
     });
 
     controller.initialize().then(() => {
@@ -180,7 +228,7 @@ function AppContent() {
       <div
         ref={viewportRef}
         className="fixed inset-0 w-full h-full cursor-grab active:cursor-grabbing"
-        aria-label="3D RPS Wars Championship Stadium"
+        aria-label="The Tesseract — 3D RPS Wars Championship Stadium"
       />
 
       {/* Mode A: Fullscreen OBS-Ready RPSN Broadcast Television Mode (?broadcast=true) */}
@@ -377,8 +425,15 @@ function AppContent() {
           onClose={() => setDiagnosticsOpen(false)}
           getDiagnostics={() => controllerRef.current!.getDiagnostics()}
           broadcastConfig={uiState.broadcastConfig}
+          leagueState={uiState.leagueState}
           onUpdateBroadcastConfig={(patch) =>
             controllerRef.current?.updateBroadcastConfig(patch)
+          }
+          onEmergencyRecovery={() =>
+            controllerRef.current?.triggerEmergencyRecovery()
+          }
+          onExportRecords={() =>
+            controllerRef.current!.exportLeagueRecordsJSON()
           }
         />
       )}

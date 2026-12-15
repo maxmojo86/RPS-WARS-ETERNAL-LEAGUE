@@ -15,6 +15,12 @@ import {
   DynamicRibbonBoard,
   TURF_UV_HALF_EXTENT,
 } from './stadiumTextures';
+import { HypercubeJumbotron } from './hypercubeJumbotron';
+import { StadiumLightingDirector } from './stadiumLightingDirector';
+import {
+  buildTesseractArchitecture,
+  TesseractArchitectureResources,
+} from './tesseractArchitecture';
 
 export interface CommentatorRig {
   id: CommentatorId;
@@ -45,6 +51,11 @@ export interface StadiumResources {
   ) => void;
   commentators: Record<CommentatorId, CommentatorRig>;
   boothWorldCenter: THREE.Vector3;
+  tesseract: TesseractArchitectureResources;
+  jumbotron: HypercubeJumbotron;
+  lightingDirector: StadiumLightingDirector;
+  grandstandFocusPoints: THREE.Vector3[];
+  tunnelFocusPoints: Record<FactionId, THREE.Vector3>;
   dispose: () => void;
 }
 
@@ -377,11 +388,55 @@ export function buildChampionshipStadium(
     group.add(boardGroup);
   }
 
-  // 6. Six Identical Stepped Spectator Grandstands (2 adjacent sections per faction, equal capacity!)
+  // 6. Six Identical Multi-Level Geometric Spectator Grandstands integrated into The Tesseract's Inner Cube
+  // Equal seating capacity (6 stands x 6 tiers x 14 seats = 504 total, 168 per faction) & unobstructed sightlines.
   const tierCount = 6;
-  const seatsPerRow = 14; // 6 * 14 = 84 per stand -> 168 per faction -> 504 total
+  const seatsPerRow = 14;
   const crowdSlots: Array<{ x: number; y: number; z: number; faction: FactionId }> =
     [];
+  const grandstandFocusPoints: THREE.Vector3[] = [];
+
+  // Shared materials for glass walkways, railings, banners & illuminated vomitory entrances
+  const standGlassRailMat = new THREE.MeshStandardMaterial({
+    color: 0x7dd3fc,
+    roughness: 0.14,
+    metalness: 0.28,
+    transparent: true,
+    opacity: 0.34,
+    depthWrite: false,
+  });
+  const stairStepMat = new THREE.MeshStandardMaterial({
+    color: 0x0f172a,
+    roughness: 0.78,
+    metalness: 0.22,
+  });
+  const entranceGlowMats: Record<FactionId, THREE.MeshStandardMaterial> = {
+    rock: new THREE.MeshStandardMaterial({
+      color: 0xe2e8f0,
+      emissive: new THREE.Color(0x94a3b8),
+      emissiveIntensity: 1.1,
+      roughness: 0.25,
+    }),
+    paper: new THREE.MeshStandardMaterial({
+      color: 0xe0f2fe,
+      emissive: new THREE.Color(0x38bdf8),
+      emissiveIntensity: 1.25,
+      roughness: 0.25,
+    }),
+    scissors: new THREE.MeshStandardMaterial({
+      color: 0xffe4e6,
+      emissive: new THREE.Color(0xf43f5e),
+      emissiveIntensity: 1.25,
+      roughness: 0.25,
+    }),
+  };
+  disposables.push(
+    standGlassRailMat,
+    stairStepMat,
+    entranceGlowMats.rock,
+    entranceGlowMats.paper,
+    entranceGlowMats.scissors,
+  );
 
   // Pre-build shared geometries for all 6 identical stands
   const tierStepH = 1.24;
@@ -396,20 +451,36 @@ export function buildChampionshipStadium(
   }
 
   const fasciaTrimGeo = new THREE.BoxGeometry(HEX_SIDE_LENGTH - 4.4, 0.22, 0.18);
+  const frontGlassRailGeo = new THREE.BoxGeometry(HEX_SIDE_LENGTH - 4.4, 0.85, 0.08);
+  const midWalkwayGeo = new THREE.BoxGeometry(HEX_SIDE_LENGTH - 0.6, 0.34, 1.85);
+  const midRailGeo = new THREE.BoxGeometry(HEX_SIDE_LENGTH - 0.8, 0.92, 0.08);
+  const stairBlockGeo = new THREE.BoxGeometry(1.45, tierStepH * 0.55, tierDepth * 0.96);
+  const bannerGeo = new THREE.BoxGeometry(4.4, 1.55, 0.08);
+  const vomitoryFrameGeo = new THREE.BoxGeometry(3.4, 2.35, 0.55);
+  const vomitoryVoidGeo = new THREE.BoxGeometry(2.5, 1.95, 0.62);
+  const vomitoryGlowGeo = new THREE.BoxGeometry(3.55, 0.18, 0.64);
   const backWallW = HEX_SIDE_LENGTH + 2.8;
-  const backWallH = tierCount * tierStepH + 4.8;
-  const backWallGeo = new THREE.BoxGeometry(backWallW, backWallH, 1.0);
-  const canopyGeo = new THREE.BoxGeometry(backWallW + 1.4, 0.52, 11.4);
-  const roofTrimGeo = new THREE.BoxGeometry(backWallW + 1.4, 0.24, 0.28);
-  const roofRibGeo = new THREE.BoxGeometry(0.45, 0.85, 11.8);
-  const backPillarGeo = new THREE.BoxGeometry(0.65, backWallH + 0.6, 0.85);
+  const backWallH = tierCount * tierStepH + 5.2;
+  const backWallGeo = new THREE.BoxGeometry(backWallW, backWallH, 0.85);
+  const upperDeckSoffitGeo = new THREE.BoxGeometry(backWallW + 1.0, 0.42, 6.2);
+  const roofTrimGeo = new THREE.BoxGeometry(backWallW + 1.0, 0.22, 0.26);
+  const backPillarGeo = new THREE.BoxGeometry(0.62, backWallH + 0.8, 0.8);
+  const tieStrutGeo = new THREE.BoxGeometry(0.42, 0.42, 5.4);
   disposables.push(
     fasciaTrimGeo,
+    frontGlassRailGeo,
+    midWalkwayGeo,
+    midRailGeo,
+    stairBlockGeo,
+    bannerGeo,
+    vomitoryFrameGeo,
+    vomitoryVoidGeo,
+    vomitoryGlowGeo,
     backWallGeo,
-    canopyGeo,
+    upperDeckSoffitGeo,
     roofTrimGeo,
-    roofRibGeo,
     backPillarGeo,
+    tieStrutGeo,
   );
 
   // Deterministic PRNG for crowd color & jitter (keeps visual state clean & reproducible)
@@ -425,10 +496,23 @@ export function buildChampionshipStadium(
     standGroup.rotation.y = edge.meshRotationY;
 
     const accentMat = factionTrimMats[edge.faction];
+    const glowMat = entranceGlowMats[edge.faction];
+
+    // Record world-space focus point for grandstand fly-through & fan camera targeting
+    grandstandFocusPoints.push(
+      new THREE.Vector3(
+        edge.midpoint.x + edge.outwardNormal.x * 8.5,
+        5.4,
+        edge.midpoint.z + edge.outwardNormal.z * 8.5,
+      ),
+    );
 
     for (let t = 0; t < tierCount; t++) {
-      const localZ = baseStandDist + t * tierDepth;
-      const y = tierStepH * (t + 0.5) + 0.28;
+      // Split seating into Lower Bowl (t = 0..2) and Upper Geometric Deck (t = 3..5) separated by mid-concourse walkway
+      const upperDeckOffsetZ = t >= 3 ? 1.35 : 0;
+      const upperDeckOffsetY = t >= 3 ? 0.45 : 0;
+      const localZ = baseStandDist + t * tierDepth + upperDeckOffsetZ;
+      const y = tierStepH * (t + 0.5) + 0.28 + upperDeckOffsetY;
       const tierW = HEX_SIDE_LENGTH - 4.2 + t * 1.02;
 
       const tierMesh = new THREE.Mesh(tierGeos[t], concreteMat);
@@ -436,10 +520,20 @@ export function buildChampionshipStadium(
       tierMesh.receiveShadow = true;
       standGroup.add(tierMesh);
 
+      // Two symmetric vertical geometric staircases ascending each stand
+      for (const stairSide of [-1, 1]) {
+        const stairX = stairSide * (tierW * 0.26);
+        const stairStep = new THREE.Mesh(stairBlockGeo, stairStepMat);
+        stairStep.position.set(stairX, y + tierStepH * 0.28, localZ - 0.08);
+        standGroup.add(stairStep);
+      }
+
       if (t === 0) {
         const frontTrim = new THREE.Mesh(fasciaTrimGeo, accentMat);
         frontTrim.position.set(0, y + tierStepH * 0.35, localZ - tierDepth * 0.52);
-        standGroup.add(frontTrim);
+        const frontGlass = new THREE.Mesh(frontGlassRailGeo, standGlassRailMat);
+        frontGlass.position.set(0, y + tierStepH * 0.85, localZ - tierDepth * 0.5);
+        standGroup.add(frontTrim, frontGlass);
       }
 
       // Populate equal seating slots on every tier of every stand
@@ -467,146 +561,127 @@ export function buildChampionshipStadium(
       }
     }
 
-    // Back wall, support pillars & cantilevered steel roof canopy
-    const backZ = baseStandDist + tierCount * tierDepth + 0.65;
+    // Mid-level geometric glass concourse walkway + railing + illuminated vomitory entrance
+    const midWalkZ = baseStandDist + 3 * tierDepth + 0.2;
+    const midWalkY = tierStepH * 3.1 + 0.35;
+    const midWalkway = new THREE.Mesh(midWalkwayGeo, darkConcreteMat);
+    midWalkway.position.set(0, midWalkY, midWalkZ);
+    const midRail = new THREE.Mesh(midRailGeo, standGlassRailMat);
+    midRail.position.set(0, midWalkY + 0.62, midWalkZ - 0.88);
+    standGroup.add(midWalkway, midRail);
+
+    // Back structural wall integrated with illuminated geometric spectator entrances & supporter banners
+    const backZ = baseStandDist + tierCount * tierDepth + 2.0;
     const backWall = new THREE.Mesh(backWallGeo, roofMat);
     backWall.position.set(0, backWallH * 0.5, backZ);
     standGroup.add(backWall);
 
-    const canopyZ = baseStandDist + tierCount * tierDepth * 0.66;
-    const canopyY = backWallH + 0.2;
-    const canopy = new THREE.Mesh(canopyGeo, roofMat);
-    canopy.position.set(0, canopyY, canopyZ);
-    canopy.rotation.x = 0.06; // Subtle upward stadium rake toward pitch
-    standGroup.add(canopy);
+    // Two illuminated spectator concourse entrances on the upper back concourse
+    for (const portalX of [-5.8, 5.8]) {
+      const vFrame = new THREE.Mesh(vomitoryFrameGeo, steelMat);
+      vFrame.position.set(portalX, backWallH - 3.0, backZ - 0.42);
+      const vVoid = new THREE.Mesh(vomitoryVoidGeo, tunnelInteriorMat);
+      vVoid.position.set(portalX, backWallH - 3.15, backZ - 0.45);
+      const vGlow = new THREE.Mesh(vomitoryGlowGeo, glowMat);
+      vGlow.position.set(portalX, backWallH - 1.82, backZ - 0.46);
+      standGroup.add(vFrame, vVoid, vGlow);
+    }
 
-    const roofTrim = new THREE.Mesh(roofTrimGeo, accentMat);
-    roofTrim.position.set(0, canopyY + 0.25, canopyZ - 5.65);
+    // Compact geometric upper gallery soffit (leaves open vertical sightlines up into The Tesseract!)
+    const soffitZ = backZ - 2.4;
+    const soffitY = backWallH + 0.15;
+    const soffit = new THREE.Mesh(upperDeckSoffitGeo, roofMat);
+    soffit.position.set(0, soffitY, soffitZ);
+    standGroup.add(soffit);
+
+    const roofTrim = new THREE.Mesh(roofTrimGeo, glowMat);
+    roofTrim.position.set(0, soffitY - 0.14, soffitZ - 3.05);
     standGroup.add(roofTrim);
 
-    // 4 structural steel ribs & rear columns per grandstand
+    // Supporter banners hung symmetrically beneath the upper gallery fascia
+    for (const bx of [-7.8, 0, 7.8]) {
+      const banner = new THREE.Mesh(bannerGeo, accentMat);
+      banner.position.set(bx, soffitY - 1.12, soffitZ - 2.6);
+      standGroup.add(banner);
+    }
+
+    // 4 structural steel rear columns + outward tie-in struts linking stands toward the inner cube frame
     [-0.39, -0.13, 0.13, 0.39].forEach((f) => {
       const rx = f * backWallW;
-      const rib = new THREE.Mesh(roofRibGeo, steelMat);
-      rib.position.set(rx, canopyY + 0.35, canopyZ);
-      rib.rotation.x = 0.06;
-      standGroup.add(rib);
-
       const pillar = new THREE.Mesh(backPillarGeo, steelMat);
       pillar.position.set(rx, backWallH * 0.5, backZ + 0.35);
       standGroup.add(pillar);
+
+      const tie = new THREE.Mesh(tieStrutGeo, steelMat);
+      tie.position.set(rx, soffitY - 0.2, backZ + 2.7);
+      standGroup.add(tie);
     });
 
     group.add(standGroup);
   }
 
-  // 7. Three Symmetric Player Entrance Tunnels (at the 3 faction apex corners: Rock N, Paper SE, Scissors SW)
-  const tunnelArchTopGeo = new THREE.BoxGeometry(5.2, 0.9, 3.6);
-  const tunnelWallGeo = new THREE.BoxGeometry(0.85, 3.2, 3.6);
-  const tunnelVoidGeo = new THREE.BoxGeometry(3.5, 2.75, 2.8);
-  const tunnelAccentGeo = new THREE.BoxGeometry(4.4, 0.24, 0.22);
+  // 7. Three Symmetric Illuminated Geometric Player Entrance Tunnels (Rock N, Paper SE, Scissors SW)
+  const tunnelArchTopGeo = new THREE.BoxGeometry(5.6, 0.95, 3.8);
+  const tunnelWallGeo = new THREE.BoxGeometry(0.85, 3.4, 3.8);
+  const tunnelVoidGeo = new THREE.BoxGeometry(3.8, 2.95, 3.0);
+  const tunnelAccentGeo = new THREE.BoxGeometry(4.8, 0.28, 0.24);
+  const tunnelPillarGlowGeo = new THREE.BoxGeometry(0.22, 3.1, 0.22);
   disposables.push(
     tunnelArchTopGeo,
     tunnelWallGeo,
     tunnelVoidGeo,
     tunnelAccentGeo,
+    tunnelPillarGlowGeo,
   );
+
+  const tunnelFocusPoints: Record<FactionId, THREE.Vector3> = {
+    rock: new THREE.Vector3(),
+    paper: new THREE.Vector3(),
+    scissors: new THREE.Vector3(),
+  };
 
   for (const faction of FACTION_LIST) {
     const sec = FACTION_SECTORS[faction];
     const tunnelDist = HEX_CIRCUMRADIUS + 4.4;
     const tunnelGroup = new THREE.Group();
-    tunnelGroup.position.set(
-      sec.outwardDir.x * tunnelDist,
-      0,
-      sec.outwardDir.z * tunnelDist,
-    );
+    const tx = sec.outwardDir.x * tunnelDist;
+    const tz = sec.outwardDir.z * tunnelDist;
+    tunnelGroup.position.set(tx, 0, tz);
     // Align local +Z along outwardDir so local -Z opens directly onto the pitch
     tunnelGroup.rotation.y = Math.atan2(sec.outwardDir.x, sec.outwardDir.z);
 
-    const leftWall = new THREE.Mesh(tunnelWallGeo, darkConcreteMat);
-    leftWall.position.set(-2.15, 1.6, 0);
-    const rightWall = new THREE.Mesh(tunnelWallGeo, darkConcreteMat);
-    rightWall.position.set(2.15, 1.6, 0);
-    const lintel = new THREE.Mesh(tunnelArchTopGeo, concreteMat);
-    lintel.position.set(0, 3.45, 0);
-    const cavity = new THREE.Mesh(tunnelVoidGeo, tunnelInteriorMat);
-    cavity.position.set(0, 1.38, 0.35);
-    const trim = new THREE.Mesh(tunnelAccentGeo, factionTrimMats[faction]);
-    trim.position.set(0, 3.45, -1.82);
+    tunnelFocusPoints[faction].set(tx, 2.1, tz);
 
-    tunnelGroup.add(leftWall, rightWall, lintel, cavity, trim);
+    const leftWall = new THREE.Mesh(tunnelWallGeo, darkConcreteMat);
+    leftWall.position.set(-2.3, 1.7, 0);
+    const rightWall = new THREE.Mesh(tunnelWallGeo, darkConcreteMat);
+    rightWall.position.set(2.3, 1.7, 0);
+    const lintel = new THREE.Mesh(tunnelArchTopGeo, concreteMat);
+    lintel.position.set(0, 3.65, 0);
+    const cavity = new THREE.Mesh(tunnelVoidGeo, tunnelInteriorMat);
+    cavity.position.set(0, 1.48, 0.35);
+    const trim = new THREE.Mesh(tunnelAccentGeo, entranceGlowMats[faction]);
+    trim.position.set(0, 3.65, -1.92);
+    const sideGlowL = new THREE.Mesh(tunnelPillarGlowGeo, entranceGlowMats[faction]);
+    sideGlowL.position.set(-1.95, 1.65, -1.92);
+    const sideGlowR = new THREE.Mesh(tunnelPillarGlowGeo, entranceGlowMats[faction]);
+    sideGlowR.position.set(1.95, 1.65, -1.92);
+
+    tunnelGroup.add(leftWall, rightWall, lintel, cavity, trim, sideGlowL, sideGlowR);
     group.add(tunnelGroup);
   }
 
-  // 8. Six Composite Stadium Corner Structures & Floodlight Towers (aligned to all 6 hexagon vertices)
-  const cornerBaseGeo = new THREE.CylinderGeometry(2.6, 3.2, 4.2, 6);
-  const cornerCollarGeo = new THREE.CylinderGeometry(1.5, 1.8, 1.2, 6);
-  const pylonGeo = new THREE.CylinderGeometry(0.52, 0.96, 25.5, 8);
-  const strutGeo = new THREE.BoxGeometry(0.38, 8.5, 0.38);
-  const headFrameGeo = new THREE.BoxGeometry(6.2, 2.3, 0.75);
-  const lampFaceGeo = new THREE.PlaneGeometry(5.6, 1.85);
-  const lampMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    emissive: 0xfff4d6,
-    emissiveIntensity: 2.2,
-    roughness: 0.15,
-  });
-  disposables.push(
-    cornerBaseGeo,
-    cornerCollarGeo,
-    pylonGeo,
-    strutGeo,
-    headFrameGeo,
-    lampFaceGeo,
-    lampMat,
+  // 8. THE TESSERACT — Projected 4D Hypercube Architectural Exoskeleton, Suspended Hypercube Jumbotron & Lighting Director
+  const tesseract = buildTesseractArchitecture(isSoftwareGl);
+  group.add(tesseract.group);
+
+  const jumbotron = new HypercubeJumbotron(maxAnisotropy);
+  group.add(jumbotron.group);
+
+  const lightingDirector = new StadiumLightingDirector(
+    tesseract.lightingTargets,
+    jumbotron,
   );
-
-  const cornerTowerRadius = HEX_CIRCUMRADIUS + 14.2;
-  for (let k = 0; k < 6; k++) {
-    const v = HEX_VERTICES[k];
-    const len = Math.hypot(v.x, v.z) || 1;
-    const ux = v.x / len;
-    const uz = v.z / len;
-    const tx = ux * cornerTowerRadius;
-    const tz = uz * cornerTowerRadius;
-
-    const tower = new THREE.Group();
-    tower.position.set(tx, 0, tz);
-
-    const basePier = new THREE.Mesh(cornerBaseGeo, darkConcreteMat);
-    basePier.position.y = 2.1;
-    tower.add(basePier);
-
-    const collar = new THREE.Mesh(cornerCollarGeo, steelMat);
-    collar.position.y = 4.6;
-    tower.add(collar);
-
-    const pylon = new THREE.Mesh(pylonGeo, steelMat);
-    pylon.position.y = 14.5;
-    tower.add(pylon);
-
-    // Architectural diagonal support buttresses
-    const strutA = new THREE.Mesh(strutGeo, steelMat);
-    strutA.position.set(0.95, 6.2, 0);
-    strutA.rotation.z = 0.24;
-    const strutB = new THREE.Mesh(strutGeo, steelMat);
-    strutB.position.set(-0.95, 6.2, 0);
-    strutB.rotation.z = -0.24;
-    tower.add(strutA, strutB);
-
-    const head = new THREE.Group();
-    head.position.set(0, 27.4, 0);
-    head.lookAt(-tx, 0, -tz);
-
-    const frame = new THREE.Mesh(headFrameGeo, steelMat);
-    const face = new THREE.Mesh(lampFaceGeo, lampMat);
-    face.position.z = 0.4;
-    head.add(frame, face);
-    tower.add(head);
-
-    group.add(tower);
-  }
 
   // 9. Instanced Animated Stadium Crowd (equal capacity across all 6 stands / 3 factions)
   const crowdGeo = new THREE.CapsuleGeometry(0.28, 0.42, 3, 6);
@@ -825,8 +900,15 @@ export function buildChampionshipStadium(
     updateOvertimeVisuals,
     commentators: { vance, mara, brix },
     boothWorldCenter,
+    tesseract,
+    jumbotron,
+    lightingDirector,
+    grandstandFocusPoints,
+    tunnelFocusPoints,
     dispose: () => {
       ribbonBoard.dispose();
+      tesseract.dispose();
+      jumbotron.dispose();
       disposables.forEach((d) => d.dispose());
     },
   };
