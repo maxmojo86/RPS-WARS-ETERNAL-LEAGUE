@@ -267,10 +267,14 @@ export function createDefaultCoachLearning(
     formationPreference: createZeroFormationRecord(),
     preyPreservationBias: 0,
     betrayalTimingBias: 0,
+    aggressionBias: 0,
+    patienceBias: 0,
     doctrineUsageCount: createZeroDoctrineRecord(),
     doctrineWinCount: createZeroDoctrineRecord(),
     prematureWipeoutsCommitted: 0,
     predatorWipesFacilitated: 0,
+    indirectAssists: 0,
+    passivityWarningsReceived: 0,
     successfulBaits: 0,
     successfulEscapes: 0,
     failedFormationChanges: 0,
@@ -307,6 +311,14 @@ export function normalizeCoachState(coach: CoachState): CoachState {
       typeof rawLearning?.betrayalTimingBias === 'number'
         ? clamp(rawLearning.betrayalTimingBias, -0.25, 0.25)
         : 0,
+    aggressionBias:
+      typeof rawLearning?.aggressionBias === 'number'
+        ? clamp(rawLearning.aggressionBias, -0.22, 0.22)
+        : 0,
+    patienceBias:
+      typeof rawLearning?.patienceBias === 'number'
+        ? clamp(rawLearning.patienceBias, -0.22, 0.22)
+        : 0,
     doctrineUsageCount: {
       ...defaultLearning.doctrineUsageCount,
       ...(rawLearning?.doctrineUsageCount ?? {}),
@@ -317,6 +329,8 @@ export function normalizeCoachState(coach: CoachState): CoachState {
     },
     prematureWipeoutsCommitted: rawLearning?.prematureWipeoutsCommitted ?? 0,
     predatorWipesFacilitated: rawLearning?.predatorWipesFacilitated ?? 0,
+    indirectAssists: rawLearning?.indirectAssists ?? 0,
+    passivityWarningsReceived: rawLearning?.passivityWarningsReceived ?? 0,
     successfulBaits: rawLearning?.successfulBaits ?? 0,
     successfulEscapes: rawLearning?.successfulEscapes ?? 0,
     failedFormationChanges: rawLearning?.failedFormationChanges ?? 0,
@@ -353,12 +367,18 @@ export interface FactionWorldModel {
   ownCentroid: { x: number; z: number };
   predCentroid: { x: number; z: number };
   preyCentroid: { x: number; z: number };
+  preyAvgVel: { x: number; z: number };
   distOwnToPred: number;
   distOwnToPrey: number;
   distPreyToPred: number;
+  minOwnToPredDist: number;
+  minPreyToPredDist: number;
   predatorPursuingOwnRatio: number;
   preyEscapeClearance: number;
   preyElimPotential: number;
+  predElimLikelihood: number;
+  safeInterceptRatio: number;
+  betrayalReadiness: number;
   predatorThreat: number;
   preyPreservation: number;
   urgency: number;
@@ -376,6 +396,8 @@ export interface CoachRuntimeState {
   lastDoctrineSwitchTime: number;
   lastFormationSwitchTime: number;
   lastRestraintEventTime: number;
+  letThemFightEnteredAt: number | null;
+  letThemFightDuration: number;
   objective: string;
   lastInstruction: string;
   predatorThreat: number;
@@ -449,10 +471,14 @@ export function buildFactionWorldModel(
   let predZ = 0;
   let preyX = 0;
   let preyZ = 0;
+  let preyVx = 0;
+  let preyVz = 0;
   let preyClearanceSum = 0;
   let preySpeedAggSum = 0;
 
+  const ownList: LiveAthleteState[] = [];
   const predList: LiveAthleteState[] = [];
+  const preyList: LiveAthleteState[] = [];
 
   for (const a of canonicalAthletes) {
     if (!a.alive) continue;
@@ -465,6 +491,7 @@ export function buildFactionWorldModel(
       ownStam += a.stamina;
       ownX += a.x;
       ownZ += a.z;
+      ownList.push(a);
     } else if (a.faction === predFaction) {
       predCount += 1;
       predStrength += power;
@@ -478,6 +505,9 @@ export function buildFactionWorldModel(
       preyStam += a.stamina;
       preyX += a.x;
       preyZ += a.z;
+      preyVx += a.vx;
+      preyVz += a.vz;
+      preyList.push(a);
       preyClearanceSum += Math.max(0, distanceToHexBoundary(a.x, a.z));
       if (p) {
         preySpeedAggSum +=
@@ -494,6 +524,8 @@ export function buildFactionWorldModel(
     predCount > 0 ? { x: predX / predCount, z: predZ / predCount } : { x: 0, z: 0 };
   const preyCentroid =
     preyCount > 0 ? { x: preyX / preyCount, z: preyZ / preyCount } : { x: 0, z: 0 };
+  const preyAvgVel =
+    preyCount > 0 ? { x: preyVx / preyCount, z: preyVz / preyCount } : { x: 0, z: 0 };
 
   const ownAvgStamina = ownCount > 0 ? ownStam / ownCount : 0;
   const predAvgStamina = predCount > 0 ? predStam / predCount : 0;
@@ -511,6 +543,22 @@ export function buildFactionWorldModel(
     preyCount > 0 && predCount > 0
       ? Math.hypot(preyCentroid.x - predCentroid.x, preyCentroid.z - predCentroid.z)
       : HEX_CIRCUMRADIUS * 2;
+
+  // Pairwise minimum distances for accurate Betrayal readiness & threat geometry
+  let minOwnToPredDist = HEX_CIRCUMRADIUS * 2;
+  for (const o of ownList) {
+    for (const pr of predList) {
+      const d = Math.hypot(o.x - pr.x, o.z - pr.z);
+      if (d < minOwnToPredDist) minOwnToPredDist = d;
+    }
+  }
+  let minPreyToPredDist = HEX_CIRCUMRADIUS * 2;
+  for (const y of preyList) {
+    for (const pr of predList) {
+      const d = Math.hypot(y.x - pr.x, y.z - pr.z);
+      if (d < minPreyToPredDist) minPreyToPredDist = d;
+    }
+  }
 
   // Evaluate how actively predators are pursuing our faction right now
   let predPursuingCount = 0;
@@ -531,6 +579,46 @@ export function buildFactionWorldModel(
   const preyEscapeClearance =
     preyCount > 0 ? preyClearanceSum / preyCount : 0;
 
+  // Safe interception route ratio: fraction of own athletes whose segment to nearest prey
+  // stays at least 7.5m clear of every surviving predator
+  let safeInterceptCount = 0;
+  if (ownCount > 0 && preyCount > 0) {
+    if (predCount === 0) {
+      safeInterceptCount = ownCount;
+    } else {
+      for (const o of ownList) {
+        let bestPrey = preyList[0];
+        let bestPreyD = Infinity;
+        for (const y of preyList) {
+          const d = Math.hypot(y.x - o.x, y.z - o.z);
+          if (d < bestPreyD) {
+            bestPreyD = d;
+            bestPrey = y;
+          }
+        }
+        const abX = bestPrey.x - o.x;
+        const abZ = bestPrey.z - o.z;
+        const abLenSq = abX * abX + abZ * abZ;
+        let routeSafe = true;
+        for (const pr of predList) {
+          // Check approach corridor (up to 82% of segment) so prey actively closing on a predator doesn't mark approach unsafe
+          const t =
+            abLenSq > 1e-6
+              ? clamp(((pr.x - o.x) * abX + (pr.z - o.z) * abZ) / abLenSq, 0, 0.82)
+              : 0;
+          const cx = o.x + abX * t;
+          const cz = o.z + abZ * t;
+          if (Math.hypot(pr.x - cx, pr.z - cz) < 6.8) {
+            routeSafe = false;
+            break;
+          }
+        }
+        if (routeSafe) safeInterceptCount += 1;
+      }
+    }
+  }
+  const safeInterceptRatio = ownCount > 0 ? safeInterceptCount / ownCount : 0;
+
   // Standings pressure (behind leader slightly elevates urgency/risk-taking)
   let pointsBehindLeader = 0;
   if (standings) {
@@ -544,9 +632,21 @@ export function buildFactionWorldModel(
 
   const remainingTime = Math.max(0, maxMatchSeconds - clock);
 
-  // Anti-deadlock urgency score [0, 1]: grows with overtime, lull since last elimination, and clock
-  const lullFactor = clamp((timeSinceLastElim - 4.5) / 12.0, 0, 0.62);
-  const timeFactor = clamp(clock / 85.0, 0, 0.35);
+  // Effective bounded patience & aggression (preserving immutable coach.personality)
+  const effectivePatience = clamp(
+    coach.personality.patience + (coach.learning.patienceBias ?? 0) * 100,
+    42,
+    98,
+  );
+  const effectiveRisk = clamp(
+    coach.personality.riskTolerance + (coach.learning.aggressionBias ?? 0) * 100,
+    40,
+    98,
+  );
+
+  // Anti-deadlock urgency score [0, 1]: breaks midgame 3-way stalls organically before overtime
+  const lullFactor = clamp((timeSinceLastElim - 3.0) / 7.5, 0, 0.72);
+  const timeFactor = clamp(clock / 56.0, 0, 0.45);
   const standingsUrgency = clamp(pointsBehindLeader / 18, 0, 0.12);
   const urgency = clamp(
     overtimeProgress * 0.85 + lullFactor + timeFactor * 0.45 + standingsUrgency,
@@ -589,55 +689,144 @@ export function buildFactionWorldModel(
         )
       : 0;
 
-  // Dynamic Prey Preservation Value [0, 1]
-  // Modest when prey is abundant (7-11), rising sharply when prey declines while predators remain strong.
+  // Predator elimination likelihood [0, 1]: how likely prey are to finish surviving predators soon
+  let predElimLikelihood = 0;
+  if (predCount > 0 && preyCount > 0) {
+    const countFactor = predCount === 1 ? 0.85 : predCount === 2 ? 0.48 : 0.12;
+    const numericalAdv = clamp((preyCount / Math.max(1, predCount) - 0.8) / 3.0, 0, 1);
+    const closeHunter = clamp(1 - minPreyToPredDist / 16, 0, 1);
+    const staminaEdge = clamp(0.5 + (preyAvgStamina - predAvgStamina) / 140, 0, 1);
+    predElimLikelihood = clamp(
+      0.34 * countFactor +
+        0.26 * numericalAdv +
+        0.28 * closeHunter +
+        0.12 * staminaEdge,
+      0,
+      1,
+    );
+  }
+
+  // 6-factor Betrayal Readiness [0, 1]:
+  // 1. Remaining predator count (strictly <= 2)
+  // 2. Predator proximity safety (not right on top of us)
+  // 3. Predator elimination likelihood
+  // 4. Available safe interception routes
+  // 5. Own athlete stamina
+  // 6. Prey escape direction alignment (prey not escaping directly behind predators)
+  let betrayalReadiness = 0;
+  if (predCount >= 1 && predCount <= 2 && preyCount >= 1 && ownCount > 0) {
+    const predCountScore = predCount === 1 ? 1.0 : 0.56;
+    const predProximitySafety = clamp((minOwnToPredDist - 6.0) / 11.0, 0, 1);
+    const staminaScore = clamp((ownAvgStamina - 28) / 52, 0, 1);
+
+    // Check whether prey escape vector moves away from surviving predators toward an interceptable lane
+    const preySpeed = Math.hypot(preyAvgVel.x, preyAvgVel.z);
+    let escapeInterceptScore = 0.55;
+    if (preySpeed > 0.5) {
+      const toOwnX = ownCentroid.x - preyCentroid.x;
+      const toOwnZ = ownCentroid.z - preyCentroid.z;
+      const dOwn = Math.hypot(toOwnX, toOwnZ) || 1;
+      const towardOwn = (preyAvgVel.x * toOwnX + preyAvgVel.z * toOwnZ) / (preySpeed * dOwn);
+      const toPredX = predCentroid.x - preyCentroid.x;
+      const toPredZ = predCentroid.z - preyCentroid.z;
+      const dPred = Math.hypot(toPredX, toPredZ) || 1;
+      const awayFromPred =
+        -(preyAvgVel.x * toPredX + preyAvgVel.z * toPredZ) / (preySpeed * dPred);
+      escapeInterceptScore = clamp(0.5 + towardOwn * 0.25 + awayFromPred * 0.25, 0.1, 1);
+    }
+
+    const hardSafeGate =
+      minOwnToPredDist >= (predCount === 1 ? 6.2 : 8.5) &&
+      ownAvgStamina >= (predCount === 1 ? 32 : 44) &&
+      safeInterceptRatio >= 0.45;
+
+    if (hardSafeGate) {
+      betrayalReadiness = clamp(
+        0.22 * predCountScore +
+          0.2 * predProximitySafety +
+          0.22 * predElimLikelihood +
+          0.18 * safeInterceptRatio +
+          0.1 * staminaScore +
+          0.08 * escapeInterceptScore,
+        0,
+        1,
+      );
+    }
+  }
+
+  // Dynamic Prey Preservation Value [0, 1]:
+  // Light when prey are abundant (6-11) to allow lively early tactical skirmishes,
+  // spiking sharply when prey drop to <= 4 while predators remain dangerous.
   let preyPreservation = 0;
   if (predCount > 0 && preyCount > 0 && ownCount > 0) {
-    const predPresence = clamp(predCount / 7, 0.18, 1.0);
+    const predPresence = clamp(predCount / 7, 0.16, 1.0);
     const preyScarcity =
       preyCount === 1
         ? 1.0
         : preyCount === 2
-          ? 0.9
+          ? 0.92
           : preyCount === 3
-            ? 0.74
+            ? 0.78
             : preyCount === 4
-              ? 0.54
+              ? 0.58
               : preyCount === 5
-                ? 0.36
-                : clamp(0.28 - (preyCount - 6) * 0.045, 0.06, 0.28);
+                ? 0.34
+                : preyCount === 6
+                  ? 0.18
+                  : clamp(0.11 - (preyCount - 7) * 0.02, 0.03, 0.11);
     const ownVulnerability = clamp(
-      (predStrength - ownStrength * 0.72) / Math.max(1.5, ownStrength) +
-        (1 - ownAvgStamina / 100) * 0.25,
+      (predStrength - ownStrength * 0.75) / Math.max(1.5, ownStrength) +
+        (1 - ownAvgStamina / 100) * 0.22,
       0,
       1,
     );
     const intelFactor =
-      0.72 +
-      ((coach.personality.strategicIntelligence * 0.4 +
-        coach.personality.patience * 0.35 +
+      0.7 +
+      ((coach.personality.strategicIntelligence * 0.38 +
+        effectivePatience * 0.37 +
         coach.personality.foresight * 0.25) /
         100) *
         0.48;
 
-    // Suppress preservation if prey is abundant & snowballing while predators are weak
+    // Suppress preservation strongly when prey are abundant (4-11) so midgame does not freeze
     const abundanceDamp =
-      preyCount >= 7 ? 0.58 : preyCount >= ownCount + 3 && predCount <= 3 ? 0.48 : 1.0;
+      preyCount >= 6
+        ? 0.24
+        : preyCount >= 4
+          ? 0.44
+          : preyCount === 3
+            ? 0.72
+            : 1.0;
 
-    // Critical protector awareness when only 1-2 prey remain against >= 3 predators (fades in deep overtime)
-    const crisisFloor = preyCount <= 2 && predCount >= 3 ? 0.56 : 0;
+    // Sharp crisis floor when only 1-2 prey remain against >= 2 predators (protects against premature wipeouts)
+    const crisisFloor =
+      preyCount === 1 && predCount >= 2
+        ? 0.78
+        : preyCount === 2 && predCount >= 3
+          ? 0.66
+          : preyCount === 2 && predCount >= 2
+            ? 0.52
+            : 0;
+
+    // Apply coach learned preservation bias primarily when prey is actually scarce (<= 4)
+    const learnedBiasScale = preyCount <= 4 ? 1.0 : 0.25;
     const rawPreservation =
-      (0.3 * predPresence +
-        0.34 * preyScarcity +
-        0.2 * preyElimPotential +
+      (0.28 * predPresence +
+        0.38 * preyScarcity +
+        0.18 * preyElimPotential +
         0.16 * ownVulnerability) *
         intelFactor *
         abundanceDamp +
-      coach.learning.preyPreservationBias;
+      coach.learning.preyPreservationBias * learnedBiasScale;
 
-    const urgencyDamped = rawPreservation * (1 - urgency * 0.62);
+    const urgencyDamp = preyCount <= 2 ? urgency * 0.34 : urgency * 0.68;
+    const urgencyDamped = rawPreservation * (1 - urgencyDamp);
+    const stalemateCrisisDecay = clamp((timeSinceLastElim - 5.5) / 10.0, 0, 0.55);
     preyPreservation = clamp(
-      Math.max(crisisFloor * (1 - overtimeProgress * 0.78), urgencyDamped),
+      Math.max(
+        crisisFloor * (1 - overtimeProgress * 0.9) * (1 - stalemateCrisisDecay),
+        urgencyDamped,
+      ),
       0,
       1,
     );
@@ -659,12 +848,18 @@ export function buildFactionWorldModel(
     ownCentroid,
     predCentroid,
     preyCentroid,
+    preyAvgVel,
     distOwnToPred,
     distOwnToPrey,
     distPreyToPred,
+    minOwnToPredDist,
+    minPreyToPredDist,
     predatorPursuingOwnRatio,
     preyEscapeClearance,
     preyElimPotential,
+    predElimLikelihood,
+    safeInterceptRatio,
+    betrayalReadiness,
     predatorThreat,
     preyPreservation,
     urgency,
@@ -694,7 +889,7 @@ function determineStrategicPhase(
 
   // Opening assessment window
   if (
-    clock < 6.0 &&
+    clock < 5.0 &&
     model.ownCount >= 9 &&
     model.predCount >= 9 &&
     model.preyCount >= 9
@@ -703,7 +898,8 @@ function determineStrategicPhase(
   }
 
   // Protector crisis: prey is critically low while multiple predators still threaten us
-  const crisisEnter = model.preyCount <= 3 && model.predCount >= 2 && model.preyPreservation >= 0.44;
+  const crisisEnter =
+    model.preyCount <= 3 && model.predCount >= 2 && model.preyPreservation >= 0.44;
   const crisisStay =
     prevPhase === 'PROTECTOR_CRISIS' &&
     model.preyCount <= 4 &&
@@ -713,20 +909,32 @@ function determineStrategicPhase(
     return 'PROTECTOR_CRISIS';
   }
 
-  // Betrayal window: predators are almost eliminated (1-2 left) while prey still exists
-  const betrayalThreshold =
-    coach.personality.riskTolerance + coach.learning.betrayalTimingBias * 100 >= 76
-      ? 3
-      : 2;
+  // Strict 6-factor Betrayal window: never activates prematurely with >= 3 predators or unsafe proximity
+  const effectiveRisk = clamp(
+    coach.personality.riskTolerance + (coach.learning.aggressionBias ?? 0) * 100,
+    40,
+    98,
+  );
+  const readinessEnterThreshold = clamp(
+    0.55 - ((effectiveRisk - 70) / 100) * 0.15 - coach.learning.betrayalTimingBias * 0.22,
+    0.42,
+    0.68,
+  );
+  const readinessStayThreshold = readinessEnterThreshold - 0.1;
+
   const betrayalEnter =
-    model.predCount <= betrayalThreshold &&
     model.predCount >= 1 &&
-    model.preyCount >= Math.max(2, model.predCount);
+    model.predCount <= 2 &&
+    model.minOwnToPredDist >= 8.2 &&
+    model.preyCount >= Math.max(2, model.predCount) &&
+    model.betrayalReadiness >= readinessEnterThreshold;
   const betrayalStay =
     prevPhase === 'BETRAYAL_WINDOW' &&
-    model.predCount <= betrayalThreshold &&
     model.predCount >= 1 &&
-    model.preyCount >= 1;
+    model.predCount <= 2 &&
+    model.minOwnToPredDist >= 6.8 &&
+    model.preyCount >= 1 &&
+    model.betrayalReadiness >= readinessStayThreshold;
   if (betrayalEnter || betrayalStay) {
     return 'BETRAYAL_WINDOW';
   }
@@ -974,11 +1182,11 @@ export function assignAthleteRoles(
     const bySpeed = [...scored].sort(
       (a, b) => b.speedScore - a.speedScore || a.ath.id.localeCompare(b.ath.id),
     );
-    const secondaryBaitId =
-      bySpeed.length >= 5 ? bySpeed[0].ath.id : null;
-    if (secondaryBaitId) {
-      roles.set(secondaryBaitId, 'bait_runner');
-      baitRunnerIds.push(secondaryBaitId);
+    // Assign 1-2 dedicated bait runners under Sandwich so bait-lure steering actively draws predators
+    const baitQuota = bySpeed.length >= 8 ? 2 : bySpeed.length >= 4 ? 1 : 0;
+    for (let k = 0; k < baitQuota; k++) {
+      roles.set(bySpeed[k].ath.id, 'bait_runner');
+      baitRunnerIds.push(bySpeed[k].ath.id);
     }
     let pressureAssigned = 0;
     for (const item of byHunt) {
@@ -1025,8 +1233,25 @@ export function assignAthleteRoles(
   }
 
   if (doctrine === 'let_them_fight') {
-    for (const item of scored) {
-      if (item.ath.stamina < 72) {
+    // Active temporary tactical withdrawal: assign scout/bait runner + active lateral screeners + stamina recovery anchors
+    const bySpeed = [...scored].sort(
+      (a, b) => b.speedScore - a.speedScore || a.ath.id.localeCompare(b.ath.id),
+    );
+    if (bySpeed.length >= 3) {
+      roles.set(bySpeed[0].ath.id, 'bait_runner');
+      baitRunnerIds.push(bySpeed[0].ath.id);
+    }
+    const byFlank = [...scored].sort(
+      (a, b) => b.flankScore - a.flankScore || a.ath.id.localeCompare(b.ath.id),
+    );
+    let screenersAssigned = 0;
+    const screenerTarget = Math.min(3, Math.max(1, Math.floor(byFlank.length / 3)));
+    for (const item of byFlank) {
+      if (roles.has(item.ath.id)) continue;
+      if (screenersAssigned < screenerTarget && item.ath.stamina >= 45) {
+        roles.set(item.ath.id, 'flanker');
+        screenersAssigned += 1;
+      } else if (item.ath.stamina < 62) {
         roles.set(item.ath.id, 'escape_runner');
       } else {
         roles.set(item.ath.id, 'formation_anchor');
@@ -1091,6 +1316,19 @@ export function evaluateCoachStrategy(
   const nextPhase = determineStrategicPhase(model, coach, previousPhase, clock);
   const p = coach.personality;
   const l = coach.learning;
+  const effectivePatience = clamp(p.patience + (l.patienceBias ?? 0) * 100, 42, 98);
+  const effectiveRisk = clamp(p.riskTolerance + (l.aggressionBias ?? 0) * 100, 40, 98);
+
+  // Track continuous duration in let_them_fight so temporary withdrawal cannot become indefinite stalling
+  if (previousDoctrine === 'let_them_fight') {
+    if (runtime.letThemFightEnteredAt === null) {
+      runtime.letThemFightEnteredAt = clock;
+    }
+    runtime.letThemFightDuration = Math.max(0, clock - runtime.letThemFightEnteredAt);
+  } else {
+    runtime.letThemFightEnteredAt = null;
+    runtime.letThemFightDuration = 0;
+  }
 
   // Score all 8 doctrines deterministically using actual world model + coach personality + learning
   const scores: Record<StrategicDoctrineId, number> = {
@@ -1116,35 +1354,35 @@ export function evaluateCoachStrategy(
 
     // 1. SANDWICH: strong when prey & predators are within herding range and urgency is rising
     scores.sandwich =
-      0.52 +
-      (1 - clamp(model.distPreyToPred / 34, 0, 1)) * 0.28 +
-      model.urgency * 0.34 +
-      (p.strategicIntelligence / 100) * 0.2 +
+      0.5 +
+      (1 - clamp(model.distPreyToPred / 34, 0, 1)) * 0.26 +
+      model.urgency * 0.32 +
+      (p.strategicIntelligence / 100) * 0.18 +
       (p.deception / 100) * 0.14 +
-      (nextPhase === 'INDIRECT_WARFARE' ? 0.14 : 0) +
-      (nextPhase === 'PROTECTOR_CRISIS' ? -0.18 : 0) +
+      (nextPhase === 'INDIRECT_WARFARE' ? 0.12 : 0) +
+      (nextPhase === 'PROTECTOR_CRISIS' ? -0.22 : 0) +
       l.doctrinePreference.sandwich +
       oppBias('sandwich');
 
-    // 2. LIVING SHIELD: strong when predators threaten us and prey can act as physical barrier
+    // 2. LIVING SHIELD: strong when predators threaten us and prey can act as local physical barrier
     scores.living_shield =
-      0.46 +
-      model.predatorThreat * 0.34 +
+      0.5 +
+      model.predatorThreat * 0.36 +
       model.preyPreservation * 0.24 +
       (p.discipline / 100) * 0.22 +
-      (p.patience / 100) * 0.14 +
-      (nextPhase === 'PROTECTOR_CRISIS' ? 0.18 : 0) -
-      model.urgency * 0.12 +
+      (effectivePatience / 100) * 0.14 +
+      (nextPhase === 'PROTECTOR_CRISIS' ? 0.2 : 0) -
+      model.urgency * 0.08 +
       l.doctrinePreference.living_shield +
       oppBias('living_shield');
 
     // 3. BAIT: strong when predators actively pursue us and we have stamina/deception to drag them to prey
     scores.bait =
-      0.44 +
-      model.predatorPursuingOwnRatio * 0.32 +
+      0.5 +
+      model.predatorPursuingOwnRatio * 0.34 +
       (model.ownAvgStamina / 100) * 0.2 +
       (p.deception / 100) * 0.24 +
-      (p.riskTolerance / 100) * 0.16 +
+      (effectiveRisk / 100) * 0.16 +
       model.urgency * 0.18 +
       (nextPhase === 'INDIRECT_WARFARE' ? 0.12 : 0) +
       l.doctrinePreference.bait +
@@ -1152,38 +1390,51 @@ export function evaluateCoachStrategy(
 
     // 4. PROTECTED PREY: spikes during Protector Crisis or high prey preservation value
     scores.protected_prey =
-      0.24 +
-      model.preyPreservation * 0.68 +
-      (model.preyCount <= 2 && model.predCount >= 2 ? 0.38 : 0) +
-      (p.patience / 100) * 0.18 +
-      (p.foresight / 100) * 0.18 +
-      (nextPhase === 'PROTECTOR_CRISIS' ? 0.28 : 0) -
-      model.urgency * 0.32 +
+      0.16 +
+      model.preyPreservation * 0.64 +
+      (model.preyCount <= 2 && model.predCount >= 2 ? 0.52 : 0) +
+      (effectivePatience / 100) * 0.14 +
+      (p.foresight / 100) * 0.16 +
+      (nextPhase === 'PROTECTOR_CRISIS' ? 0.38 : 0) -
+      model.urgency * 0.38 +
       l.doctrinePreference.protected_prey +
       oppBias('protected_prey');
 
-    // 5. LET THEM FIGHT: strong when prey & predators are already close/clashing or our stamina is low
-    const clashActive = clamp(1 - model.distPreyToPred / 24, 0, 1);
+    // 5. LET THEM FIGHT: strictly temporary tactical withdrawal when opponents actively clash or stamina is depleted
+    const clashActive = clamp(1 - model.distPreyToPred / 20, 0, 1);
+    const recentCombat = timeSinceLastElim <= 5.5 ? 0.24 : -0.26;
+    const durationDecay =
+      runtime.letThemFightDuration > 3.5
+        ? (runtime.letThemFightDuration - 3.5) * 0.26
+        : 0;
     scores.let_them_fight =
-      0.44 +
+      0.46 +
       clashActive * 0.36 +
-      (1 - model.ownAvgStamina / 100) * 0.32 +
-      (p.patience / 100) * 0.22 +
-      (p.emotionalControl / 100) * 0.14 +
-      (nextPhase === 'OPENING' ? 0.14 : 0) -
-      model.urgency * 0.58 -
-      (model.overtimeActive ? 0.38 : 0) +
+      recentCombat +
+      (1 - model.ownAvgStamina / 100) * 0.4 +
+      (effectivePatience / 100) * 0.16 +
+      (p.emotionalControl / 100) * 0.12 -
+      durationDecay -
+      model.urgency * 0.62 -
+      (model.overtimeActive ? 0.55 : 0) +
       l.doctrinePreference.let_them_fight +
       oppBias('let_them_fight');
 
-    // 6. BETRAYAL: strong in Betrayal Window (predators almost gone) or high-urgency aggressive strike
+    // 6. BETRAYAL: strictly gated by 6-factor betrayalReadiness (never premature when predCount >= 3)
+    const prematureGatePenalty =
+      model.predCount >= 3 || model.minOwnToPredDist < 7.5
+        ? -1.2
+        : model.betrayalReadiness < 0.38
+          ? -0.6
+          : 0;
     scores.betrayal =
-      0.16 +
-      (nextPhase === 'BETRAYAL_WINDOW' ? 0.78 : 0) +
-      (model.predCount <= 2 ? 0.32 : -0.22) +
-      model.urgency * 0.42 +
-      (p.riskTolerance / 100) * 0.2 +
-      (p.foresight / 100) * 0.12 +
+      0.18 +
+      prematureGatePenalty +
+      (nextPhase === 'BETRAYAL_WINDOW' ? 0.85 : 0) +
+      model.betrayalReadiness * 0.64 +
+      (model.predCount === 1 ? 0.3 : 0) +
+      (effectiveRisk / 100) * 0.16 +
+      (p.foresight / 100) * 0.14 +
       l.betrayalTimingBias +
       l.doctrinePreference.betrayal +
       oppBias('betrayal');
@@ -1210,14 +1461,22 @@ export function evaluateCoachStrategy(
     previousPhase === 'EXECUTION' ||
     previousPhase === 'DESPERATE_SURVIVAL';
 
+  // Force exit from temporary let_them_fight if duration exceeds 7.5s or deadlock looms
+  const forceExitWithdrawal =
+    previousDoctrine === 'let_them_fight' &&
+    bestDoctrine !== 'let_them_fight' &&
+    (runtime.letThemFightDuration >= 7.5 ||
+      (runtime.letThemFightDuration >= 4.5 && timeSinceLastElim >= 5.5) ||
+      model.overtimeActive);
+
   // Hysteresis & decision cooldown prevent rapid oscillation between doctrines
-  const reactionCooldown = 3.2 - (p.adaptability / 100) * 1.4; // ~1.8s - 2.6s
-  const hysteresisMargin = 0.13 - (p.adaptability / 100) * 0.04;
+  const reactionCooldown = 3.0 - (p.adaptability / 100) * 1.3; // ~1.7s - 2.5s
+  const hysteresisMargin = 0.12 - (p.adaptability / 100) * 0.04;
   const elapsedSinceSwitch = clock - runtime.lastDoctrineSwitchTime;
   const currentScore = scores[previousDoctrine] ?? -10;
 
   let chosenDoctrine = previousDoctrine;
-  if (isEmergencyPhase) {
+  if (isEmergencyPhase || forceExitWithdrawal) {
     chosenDoctrine = bestDoctrine;
   } else if (
     bestDoctrine !== previousDoctrine &&
@@ -1233,6 +1492,13 @@ export function evaluateCoachStrategy(
   const changedPhase = nextPhase !== previousPhase;
   if (changedDoctrine) {
     runtime.lastDoctrineSwitchTime = clock;
+    if (chosenDoctrine === 'let_them_fight') {
+      runtime.letThemFightEnteredAt = clock;
+      runtime.letThemFightDuration = 0;
+    } else {
+      runtime.letThemFightEnteredAt = null;
+      runtime.letThemFightDuration = 0;
+    }
   }
 
   // Optional mid-match formation shift on major phase transitions (longer 9s cooldown)
@@ -1387,13 +1653,29 @@ export function adaptCoachAfterMatch(
     coach.currentDoctrine;
   const prematureWipe =
     telemetry?.prematurePreyWipeouts.includes(faction) ?? false;
+  const prematureWipeDoc = telemetry?.prematureWipeoutDoctrine?.[faction];
   const facilitatedPredWipe =
     telemetry?.predatorWipeFacilitated.includes(faction) ?? false;
+  const matchIndirectAssists = telemetry?.indirectAssists?.[faction] ?? 0;
+  const assistsByDoc = telemetry?.indirectAssistsByDoctrine?.[faction];
+  const herdingEff = telemetry?.herdingEffectiveness?.[faction] ?? 0;
+  const shieldByDoc = telemetry?.shieldingAlignmentByDoctrine?.[faction];
+  const activePlay = telemetry?.activePlay?.[faction];
+  const passivityWarnings = activePlay?.passivityWarnings ?? 0;
+  const engagementOrders = activePlay?.engagementOrders ?? 0;
+  const longestInactive = activePlay?.longestInactivePeriodSeconds ?? 0;
+  const wasExcessivelyPassive =
+    passivityWarnings > 0 ||
+    engagementOrders > 0 ||
+    longestInactive >= 6.0 ||
+    archive.drawReason === 'time_limit';
+
   const baits = telemetry?.successfulBaits[faction] ?? 0;
   const escapes = telemetry?.successfulEscapes[faction] ?? 0;
   const failedFormChanges = telemetry?.failedFormationChanges[faction] ?? 0;
   const betrayalScore = telemetry?.betrayalTimingScore[faction] ?? 0;
   const lossesByDoc = telemetry?.doctrineLosses[faction];
+  const ticksByDoc = telemetry?.doctrineTicks[faction];
   const predPrimaryDoc =
     telemetry?.primaryDoctrine[predator] ??
     allCoaches?.[predator]?.currentDoctrine;
@@ -1411,6 +1693,10 @@ export function adaptCoachAfterMatch(
     },
     ...coach.recentResults,
   ].slice(0, 6);
+
+  const recentPrematureCount = updatedHistory.filter(
+    (r) => r.prematurePreyWipeout,
+  ).length;
 
   // Clone learning state for bounded, deterministic updates
   const p = coach.personality;
@@ -1438,61 +1724,179 @@ export function adaptCoachAfterMatch(
     nextDocWins[primaryDoctrine] = (nextDocWins[primaryDoctrine] ?? 0) + 1;
   }
 
-  // 1. Outcome reinforcement for primary doctrine & opening formation
-  const outcomeSignal = won ? 1.0 : drew ? 0.15 : -0.65;
-  nextDocPref[primaryDoctrine] = clamp(
-    nextDocPref[primaryDoctrine] + outcomeSignal * lr,
-    -0.42,
-    0.42,
-  );
-  const usedFormation = archive.tacticsUsed[faction] ?? coach.currentTactic;
-  nextFormPref[usedFormation] = clamp(
-    nextFormPref[usedFormation] + outcomeSignal * lr * 0.85,
-    -0.32,
-    0.32,
-  );
-
-  // 2. Premature prey elimination penalty -> reinforce prey preservation & indirect doctrines
-  let nextPreyBias = coach.learning.preyPreservationBias;
-  if (prematureWipe) {
-    nextPreyBias = clamp(nextPreyBias + lr * 1.15, -0.25, 0.25);
-    nextDocPref.protected_prey = clamp(nextDocPref.protected_prey + lr * 0.75, -0.42, 0.42);
-    nextDocPref.living_shield = clamp(nextDocPref.living_shield + lr * 0.55, -0.42, 0.42);
-    nextDocPref.sandwich = clamp(nextDocPref.sandwich + lr * 0.4, -0.42, 0.42);
-    nextFormPref.blitz_rush = clamp(nextFormPref.blitz_rush - lr * 0.6, -0.32, 0.32);
-  } else if (!won && archive.winner === prey) {
-    // Prey won the match -> coach was slightly too passive toward prey
-    nextPreyBias = clamp(nextPreyBias - lr * 0.6, -0.25, 0.25);
-  }
-
-  // 3. Facilitated predator wipeout reward
-  if (facilitatedPredWipe) {
+  // 1. Situation-aware doctrine & formation evaluation (do NOT blindly reward winning or stalling)
+  const baseOutcomeSignal = won ? 0.65 : drew ? -0.1 : -0.55;
+  const passiveDamp = wasExcessivelyPassive && won ? 0.25 : 1.0;
+  if (
+    primaryDoctrine !== 'total_execution' &&
+    primaryDoctrine !== 'scattered_survival' &&
+    !(primaryDoctrine === 'let_them_fight' && wasExcessivelyPassive)
+  ) {
     nextDocPref[primaryDoctrine] = clamp(
-      nextDocPref[primaryDoctrine] + lr * 0.65,
+      nextDocPref[primaryDoctrine] + baseOutcomeSignal * passiveDamp * lr,
       -0.42,
       0.42,
     );
   }
+  const usedFormation = archive.tacticsUsed[faction] ?? coach.currentTactic;
+  nextFormPref[usedFormation] = clamp(
+    nextFormPref[usedFormation] + baseOutcomeSignal * passiveDamp * lr * 0.8,
+    -0.32,
+    0.32,
+  );
 
-  // 4. Successful baits & escapes reinforcement
-  if (baits > 0) {
-    nextDocPref.bait = clamp(nextDocPref.bait + lr * 0.55 * Math.min(2, baits), -0.42, 0.42);
+  // 2. Repeated premature prey wipeout recognition -> adapt preservation, aggression, patience & formation
+  let nextPreyBias = coach.learning.preyPreservationBias;
+  let nextAggressionBias = coach.learning.aggressionBias ?? 0;
+  let nextPatienceBias = coach.learning.patienceBias ?? 0;
+
+  if (prematureWipe) {
+    const repeatMult = 1 + 0.3 * Math.max(0, recentPrematureCount - 1);
+    nextPreyBias = clamp(nextPreyBias + lr * 0.65 * repeatMult, -0.16, 0.16);
+    nextAggressionBias = clamp(
+      nextAggressionBias - lr * 0.48 * repeatMult,
+      -0.16,
+      0.16,
+    );
+    nextPatienceBias = clamp(
+      nextPatienceBias + lr * 0.42 * repeatMult,
+      -0.16,
+      0.16,
+    );
+
+    // Penalize whichever doctrine was actually active when the premature wipeout occurred
+    if (
+      prematureWipeDoc &&
+      prematureWipeDoc !== 'total_execution' &&
+      prematureWipeDoc !== 'scattered_survival'
+    ) {
+      nextDocPref[prematureWipeDoc] = clamp(
+        nextDocPref[prematureWipeDoc] - lr * 0.55 * repeatMult,
+        -0.28,
+        0.28,
+      );
+    }
+    nextDocPref.protected_prey = clamp(
+      nextDocPref.protected_prey + lr * 0.4 * Math.min(1.5, repeatMult),
+      -0.28,
+      0.28,
+    );
+    nextDocPref.living_shield = clamp(
+      nextDocPref.living_shield + lr * 0.34,
+      -0.28,
+      0.28,
+    );
+    // Aggressive coaches specifically learn to dial back Blitz Rush after repeated premature wipes
+    nextFormPref.blitz_rush = clamp(
+      nextFormPref.blitz_rush - lr * 0.72 * repeatMult,
+      -0.28,
+      0.28,
+    );
+    if (usedFormation === 'blitz_rush') {
+      nextFormPref.wing_flank = clamp(
+        nextFormPref.wing_flank + lr * 0.35,
+        -0.28,
+        0.28,
+      );
+      nextFormPref.balanced_press = clamp(
+        nextFormPref.balanced_press + lr * 0.35,
+        -0.28,
+        0.28,
+      );
+    }
+  } else if (!won && archive.winner === prey) {
+    // Prey won the match -> coach was slightly too passive toward prey or mistimed betrayal
+    nextPreyBias = clamp(nextPreyBias - lr * 0.28, -0.16, 0.16);
+    nextAggressionBias = clamp(nextAggressionBias + lr * 0.24, -0.16, 0.16);
+    nextPatienceBias = clamp(nextPatienceBias - lr * 0.22, -0.16, 0.16);
+  } else if (!won && archive.winner === predator) {
+    // Predator won -> coach failed to leverage or preserve prey enough to eliminate predator
+    nextPreyBias = clamp(nextPreyBias + lr * 0.24, -0.16, 0.16);
+    nextPatienceBias = clamp(nextPatienceBias + lr * 0.18, -0.16, 0.16);
+    nextAggressionBias = clamp(nextAggressionBias - lr * 0.16, -0.16, 0.16);
+  } else if (won && !wasExcessivelyPassive) {
+    // Clean active win -> gentle mean-reversion toward equilibrium
+    nextPreyBias = clamp(nextPreyBias * 0.96, -0.16, 0.16);
   }
-  if (escapes > 0) {
-    nextFormPref.evasive_kite = clamp(
-      nextFormPref.evasive_kite + lr * 0.35 * Math.min(2, escapes),
-      -0.32,
-      0.32,
+
+  // 3. Situation-aware tactical effectiveness rewards (Indirect Assists, Herding, Shielding)
+  if (assistsByDoc) {
+    for (const d of DOCTRINE_LIST) {
+      if (d === 'scattered_survival' || d === 'total_execution') continue;
+      const aCount = assistsByDoc[d] ?? 0;
+      if (aCount > 0) {
+        nextDocPref[d] = clamp(
+          nextDocPref[d] + lr * 0.22 * Math.min(2.0, aCount),
+          -0.28,
+          0.28,
+        );
+      }
+    }
+  }
+  if ((ticksByDoc?.sandwich ?? 0) >= 90) {
+    const herdDelta = herdingEff >= 0.72 ? lr * 0.12 : herdingEff < 0.35 ? -lr * 0.18 : 0;
+    nextDocPref.sandwich = clamp(nextDocPref.sandwich + herdDelta, -0.28, 0.28);
+  }
+  if (shieldByDoc && typeof shieldByDoc.living_shield === 'number' && (ticksByDoc?.living_shield ?? 0) >= 90) {
+    const shieldDelta =
+      shieldByDoc.living_shield >= -0.35
+        ? lr * 0.24
+        : shieldByDoc.living_shield < -0.58
+          ? -lr * 0.16
+          : 0;
+    nextDocPref.living_shield = clamp(
+      nextDocPref.living_shield + shieldDelta,
+      -0.28,
+      0.28,
     );
   }
 
-  // 5. Per-doctrine athlete loss penalties & failed formation shift penalty
-  if (lossesByDoc) {
+  // 4. Anti-Passivity penalty: NEVER reward prolonged inactivity or stalling
+  if (wasExcessivelyPassive) {
+    const passivityPenalty =
+      lr * (0.65 + passivityWarnings * 0.35 + engagementOrders * 0.5);
+    nextDocPref.let_them_fight = clamp(
+      nextDocPref.let_them_fight - passivityPenalty,
+      -0.28,
+      0.28,
+    );
+    nextPatienceBias = clamp(nextPatienceBias - lr * 0.4, -0.16, 0.16);
+    nextAggressionBias = clamp(nextAggressionBias + lr * 0.34, -0.16, 0.16);
+  }
+
+  // 5. Successful baits (when actively running bait) & escapes reinforcement
+  if (baits > 0 && primaryDoctrine === 'bait') {
+    nextDocPref.bait = clamp(
+      nextDocPref.bait + lr * 0.12 * Math.min(2, baits),
+      -0.28,
+      0.28,
+    );
+  }
+  if (escapes > 0) {
+    nextFormPref.evasive_kite = clamp(
+      nextFormPref.evasive_kite + lr * 0.22 * Math.min(2, escapes),
+      -0.28,
+      0.28,
+    );
+  }
+
+  // 6. Per-doctrine athlete loss rate evaluation (situational efficiency, not raw match outcome)
+  if (lossesByDoc && ticksByDoc) {
     for (const d of DOCTRINE_LIST) {
       if (d === 'scattered_survival' || d === 'total_execution') continue;
       const losses = lossesByDoc[d] ?? 0;
-      if (losses >= 4) {
-        nextDocPref[d] = clamp(nextDocPref[d] - lr * 0.32 * (losses - 3), -0.42, 0.42);
+      const secs = (ticksByDoc[d] ?? 0) / 30;
+      if (secs >= 3.0) {
+        const lossRatePer10s = (losses / secs) * 10;
+        if (lossRatePer10s >= 3.5 && losses >= 3) {
+          nextDocPref[d] = clamp(
+            nextDocPref[d] - lr * 0.24 * Math.min(2.5, lossRatePer10s - 2.5),
+            -0.28,
+            0.28,
+          );
+        } else if (lossRatePer10s <= 0.9 && secs >= 6.0 && !wasExcessivelyPassive && d !== 'let_them_fight') {
+          nextDocPref[d] = clamp(nextDocPref[d] + lr * 0.18, -0.28, 0.28);
+        }
       }
     }
   }
@@ -1504,7 +1908,7 @@ export function adaptCoachAfterMatch(
     );
   }
 
-  // 6. Betrayal timing adjustment
+  // 7. Betrayal timing adjustment
   let nextBetrayalBias = coach.learning.betrayalTimingBias;
   if (Math.abs(betrayalScore) > 0.01) {
     nextBetrayalBias = clamp(
@@ -1513,28 +1917,35 @@ export function adaptCoachAfterMatch(
       0.25,
     );
     nextDocPref.betrayal = clamp(
-      nextDocPref.betrayal + betrayalScore * lr * 0.5,
+      nextDocPref.betrayal + betrayalScore * lr * 0.45,
       -0.42,
       0.42,
     );
   }
 
-  // 7. Opponent-coach matchup learning (bounded)
-  if (predPrimaryDoc) {
+  // 8. Opponent-coach matchup learning (bounded, dampened when excessively passive)
+  if (predPrimaryDoc && primaryDoctrine !== 'let_them_fight') {
     const mKey = `${predPrimaryDoc}:${primaryDoctrine}`;
     const prevVal = nextVsOpp[mKey] ?? 0;
-    nextVsOpp[mKey] = clamp(prevVal + outcomeSignal * lr * 0.65, -0.24, 0.24);
+    nextVsOpp[mKey] = clamp(
+      prevVal + baseOutcomeSignal * passiveDamp * lr * 0.65,
+      -0.24,
+      0.24,
+    );
   }
 
-  // 8. Gentle personality-anchor regularization (prevents all coaches collapsing into clones!)
+  // 9. Gentle personality-anchor regularization (prevents coaches collapsing into clones!)
   for (const d of DOCTRINE_LIST) {
     if (d === 'scattered_survival' || d === 'total_execution') continue;
     nextDocPref[d] = clamp(
-      nextDocPref[d] + (baselineDocPrefs[d] - nextDocPref[d]) * 0.035,
-      -0.42,
-      0.42,
+      nextDocPref[d] + (baselineDocPrefs[d] - nextDocPref[d]) * 0.06,
+      -0.28,
+      0.28,
     );
   }
+  nextPreyBias = clamp(nextPreyBias * 0.96, -0.16, 0.16);
+  nextAggressionBias = clamp(nextAggressionBias * 0.955, -0.16, 0.16);
+  nextPatienceBias = clamp(nextPatienceBias * 0.955, -0.16, 0.16);
 
   // Select next fixture's opening formation & opening strategic doctrine
   const candidateOpenDoctrines: StrategicDoctrineId[] = [
@@ -1553,8 +1964,9 @@ export function adaptCoachAfterMatch(
       nextDocPref[d] +
       baselineDocPrefs[d] * 0.65 +
       oppMod +
-      (d === coach.currentDoctrine && won ? 0.08 : 0) +
-      (d === 'protected_prey' && prematureWipe ? 0.12 : 0);
+      (d === coach.currentDoctrine && won && !wasExcessivelyPassive ? 0.08 : 0) +
+      (d === 'protected_prey' && prematureWipe ? 0.1 : 0) +
+      (d === 'let_them_fight' ? -0.18 : 0); // Prefer active openings over immediate withdrawal
     const tieBetter =
       Math.abs(score - bestDocScore) <= 1e-9 &&
       hashSeed(archive.seed, 'next_doc', faction, d) <
@@ -1565,17 +1977,20 @@ export function adaptCoachAfterMatch(
     }
   }
 
-  // Select next opening formation cleanly paired with doctrine + standings + learned preference
+  // Select next opening formation cleanly paired with doctrine + standings + learned preferences
   const predatorWon = !archive.isDraw && archive.winner === predator;
   const preyWon = !archive.isDraw && archive.winner === prey;
   const myStanding = standings[faction];
+  const effRisk = clamp(p.riskTolerance + nextAggressionBias * 100, 40, 98);
+  const effPatience = clamp(p.patience + nextPatienceBias * 100, 42, 98);
 
   const formScores: Record<CoachTacticId, number> = {
     blitz_rush:
       nextFormPref.blitz_rush +
-      (p.riskTolerance / 100) * 0.22 +
-      (preyWon ? 0.16 : 0) -
-      (prematureWipe ? 0.2 : 0),
+      (effRisk / 100) * 0.2 +
+      (preyWon ? 0.14 : 0) -
+      (prematureWipe ? 0.24 : 0) -
+      (recentPrematureCount >= 2 ? 0.16 : 0),
     phalanx_shield:
       nextFormPref.phalanx_shield +
       (p.discipline / 100) * 0.24 +
@@ -1587,17 +2002,18 @@ export function adaptCoachAfterMatch(
       (nextDoctrine === 'sandwich' ? 0.18 : 0),
     evasive_kite:
       nextFormPref.evasive_kite +
-      (p.patience / 100) * 0.2 +
+      (effPatience / 100) * 0.2 +
       (nextDoctrine === 'bait' || nextDoctrine === 'let_them_fight' ? 0.16 : 0) +
       (predatorWon ? 0.16 : 0),
     balanced_press:
       nextFormPref.balanced_press +
       (p.strategicIntelligence / 100) * 0.2 +
-      (nextDoctrine === 'protected_prey' ? 0.16 : 0),
+      (nextDoctrine === 'protected_prey' ? 0.16 : 0) +
+      (recentPrematureCount >= 2 ? 0.12 : 0),
   };
 
-  if (won && myStanding.winStreak >= 1) {
-    formScores[coach.currentTactic] += 0.1;
+  if (won && !wasExcessivelyPassive && myStanding.winStreak >= 1) {
+    formScores[coach.currentTactic] += 0.08;
   }
 
   let nextFormation: CoachTacticId = coach.currentTactic;
@@ -1619,9 +2035,11 @@ export function adaptCoachAfterMatch(
 
   let rationale: string;
   if (prematureWipe) {
-    rationale = `Eliminated ${FACTIONS[prey].name} too early while ${FACTIONS[predator].name} remained strong. Pairing ${TACTIC_PROFILES[nextFormation].label} + ${DOCTRINE_PROFILES[nextDoctrine].label} to preserve our natural predator counter.`;
-  } else if (won && facilitatedPredWipe) {
-    rationale = `Indirect warfare worked cleanly against ${FACTIONS[predator].name}. Staying sharp with ${TACTIC_PROFILES[nextFormation].label} + ${DOCTRINE_PROFILES[nextDoctrine].label}.`;
+    rationale = `Eliminated ${FACTIONS[prey].name} too early (${recentPrematureCount} of last ${updatedHistory.length}) while ${FACTIONS[predator].name} remained strong. Pairing ${TACTIC_PROFILES[nextFormation].label} + ${DOCTRINE_PROFILES[nextDoctrine].label} with higher restraint.`;
+  } else if (wasExcessivelyPassive) {
+    rationale = `Avoided prolonged disengagement (${longestInactive.toFixed(1)}s lull). Shifting to active ${TACTIC_PROFILES[nextFormation].label} + ${DOCTRINE_PROFILES[nextDoctrine].label}.`;
+  } else if (matchIndirectAssists > 0) {
+    rationale = `Logged ${matchIndirectAssists} attributed indirect assist${matchIndirectAssists === 1 ? '' : 's'} against ${FACTIONS[predator].name}. Deploying ${TACTIC_PROFILES[nextFormation].label} + ${DOCTRINE_PROFILES[nextDoctrine].label}.`;
   } else if (baits > 0) {
     rationale = `Logged ${baits} successful bait maneuver${baits === 1 ? '' : 's'} into ${FACTIONS[prey].name}. Deploying ${TACTIC_PROFILES[nextFormation].label} + ${DOCTRINE_PROFILES[nextDoctrine].label} next fixture.`;
   } else if (drew) {
@@ -1631,7 +2049,7 @@ export function adaptCoachAfterMatch(
   } else if (preyWon) {
     rationale = `${FACTIONS[prey].teamName} escaped our containment to take the match. Tuning betrayal timing with ${TACTIC_PROFILES[nextFormation].label} + ${DOCTRINE_PROFILES[nextDoctrine].label}.`;
   } else {
-    rationale = `Running ${TACTIC_PROFILES[nextFormation].label} + ${DOCTRINE_PROFILES[nextDoctrine].label} (Prey preservation bias ${nextPreyBias >= 0 ? '+' : ''}${(nextPreyBias * 100).toFixed(0)}%).`;
+    rationale = `Running ${TACTIC_PROFILES[nextFormation].label} + ${DOCTRINE_PROFILES[nextDoctrine].label} (Prey bias ${nextPreyBias >= 0 ? '+' : ''}${(nextPreyBias * 100).toFixed(0)}%, Aggr ${nextAggressionBias >= 0 ? '+' : ''}${(nextAggressionBias * 100).toFixed(0)}%).`;
   }
 
   return {
@@ -1646,12 +2064,17 @@ export function adaptCoachAfterMatch(
       formationPreference: nextFormPref,
       preyPreservationBias: nextPreyBias,
       betrayalTimingBias: nextBetrayalBias,
+      aggressionBias: nextAggressionBias,
+      patienceBias: nextPatienceBias,
       doctrineUsageCount: nextUsage,
       doctrineWinCount: nextDocWins,
       prematureWipeoutsCommitted:
         coach.learning.prematureWipeoutsCommitted + (prematureWipe ? 1 : 0),
       predatorWipesFacilitated:
         coach.learning.predatorWipesFacilitated + (facilitatedPredWipe ? 1 : 0),
+      indirectAssists: (coach.learning.indirectAssists ?? 0) + matchIndirectAssists,
+      passivityWarningsReceived:
+        (coach.learning.passivityWarningsReceived ?? 0) + passivityWarnings,
       successfulBaits: coach.learning.successfulBaits + baits,
       successfulEscapes: coach.learning.successfulEscapes + escapes,
       failedFormationChanges:

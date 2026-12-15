@@ -271,7 +271,7 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                         <span>DEC {coach.personality.deception}</span>
                         <span>RSK {coach.personality.riskTolerance}</span>
                         <span>· Baits {coach.learning.successfulBaits}</span>
-                        <span>· Fac. Wipes {coach.learning.predatorWipesFacilitated}</span>
+                        <span>· Assists {coach.learning.indirectAssists ?? coach.learning.predatorWipesFacilitated}</span>
                       </div>
                     </div>
                   );

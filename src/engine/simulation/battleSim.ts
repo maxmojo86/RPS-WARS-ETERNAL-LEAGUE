@@ -17,6 +17,11 @@ import {
   StrategicEvent,
 } from '../../types/league';
 import {
+  ActivePlayAndAssistTracker,
+  AthletePosSnap,
+  MonitorFactionContext,
+} from './activePlayMonitor';
+import {
   closestPointInHexagon,
   computeHexBoundaryAvoidance,
   CURRENT_ARENA_VERSION,
@@ -218,6 +223,7 @@ export class BattleSimulation {
     scissors: 0,
   };
   private prematurePreyWipeouts = new Set<FactionId>();
+  private prematureWipeoutDoctrine: Partial<Record<FactionId, StrategicDoctrineId>> = {};
   private predatorWipeFacilitated = new Set<FactionId>();
   private baitedPredators = new Map<string, BaitMark>();
   private athleteInDanger = new Set<string>();
@@ -228,6 +234,47 @@ export class BattleSimulation {
     paper: 0,
     scissors: 0,
   };
+  private timeToFirstElimination: number | null = null;
+
+  // Physical effectiveness telemetry (actual herding & actual shielding alignment)
+  private herdingPressuredTicks: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private herdingEffectiveTicks: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private herdingClosureMeters: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private shieldAlignSum: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private shieldAlignSamples: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private shieldAlignByDocSum: Record<FactionId, Record<StrategicDoctrineId, number>> = {
+    rock: createZeroDoctrineRecord(),
+    paper: createZeroDoctrineRecord(),
+    scissors: createZeroDoctrineRecord(),
+  };
+  private shieldAlignByDocSamples: Record<FactionId, Record<StrategicDoctrineId, number>> = {
+    rock: createZeroDoctrineRecord(),
+    paper: createZeroDoctrineRecord(),
+    scissors: createZeroDoctrineRecord(),
+  };
+
+  // Observation-only Active Play Engagement Monitor + Interaction-Chain Indirect Assist Tracker
+  public readonly activePlayTracker: ActivePlayAndAssistTracker;
 
   constructor(
     matchId: string,
@@ -240,6 +287,7 @@ export class BattleSimulation {
     standings?: Record<FactionId, FactionStanding>,
   ) {
     this.matchId = matchId;
+    this.activePlayTracker = new ActivePlayAndAssistTracker(matchId);
     this.season = season;
     this.week = week;
     this.matchInWeek = matchInWeek;
@@ -293,6 +341,8 @@ export class BattleSimulation {
       lastDoctrineSwitchTime: -10,
       lastFormationSwitchTime: -10,
       lastRestraintEventTime: -12,
+      letThemFightEnteredAt: coach.currentDoctrine === 'let_them_fight' ? 0 : null,
+      letThemFightDuration: 0,
       objective: `${DOCTRINE_PROFILES[coach.currentDoctrine].description}`,
       lastInstruction: `Opening: ${TACTIC_PROFILES[coach.currentTactic].label} + ${DOCTRINE_PROFILES[coach.currentDoctrine].label}`,
       predatorThreat: 0.35,
@@ -628,13 +678,172 @@ export class BattleSimulation {
     }
 
     // 1. Utility-based AI steering + movement phase (Doctrine + Tactical Role + Autonomy)
-    const posSnapshot = new Map<
-      string,
-      { x: number; z: number; vx: number; vz: number }
-    >();
+    const posSnapshot = new Map<string, AthletePosSnap>();
+    const aliveByFaction: Record<FactionId, LiveAthleteState[]> = {
+      rock: [],
+      paper: [],
+      scissors: [],
+    };
     for (const a of this.canonicalAthletes) {
       posSnapshot.set(a.id, { x: a.x, z: a.z, vx: a.vx, vz: a.vz });
+      if (a.alive) {
+        aliveByFaction[a.faction].push(a);
+      }
     }
+
+    // Helper: compute local cluster position of a faction near an anchor point (rotation-invariant)
+    const getLocalCluster = (
+      members: readonly LiveAthleteState[],
+      refX: number,
+      refZ: number,
+      radius: number,
+    ): { x: number; z: number; vx: number; vz: number; found: boolean } => {
+      let wx = 0;
+      let wz = 0;
+      let wvx = 0;
+      let wvz = 0;
+      let wSum = 0;
+      const rSq = radius * radius;
+      for (const m of members) {
+        const ms = posSnapshot.get(m.id)!;
+        const dx = ms.x - refX;
+        const dz = ms.z - refZ;
+        const dSq = dx * dx + dz * dz;
+        if (dSq <= rSq) {
+          const w = 1 / (Math.sqrt(dSq) + 2.0);
+          wx += ms.x * w;
+          wz += ms.z * w;
+          wvx += ms.vx * w;
+          wvz += ms.vz * w;
+          wSum += w;
+        }
+      }
+      if (wSum > 0) {
+        return {
+          x: wx / wSum,
+          z: wz / wSum,
+          vx: wvx / wSum,
+          vz: wvz / wSum,
+          found: true,
+        };
+      }
+      return { x: refX, z: refZ, vx: 0, vz: 0, found: false };
+    };
+
+    // Shared role-based bait-runner steering (used by BOTH Bait & Sandwich + Let Them Fight scouts)
+    const computeBaitRunnerSteering = (
+      selfSnap: AthletePosSnap,
+      slotIdx: number,
+      nearestPred: LiveAthleteState | null,
+      nearestPredDist: number,
+      nearestPrey: LiveAthleteState | null,
+      preys: readonly LiveAthleteState[],
+      preyCentroid: { x: number; z: number },
+      restraint: number,
+      isScoutMode: boolean,
+    ): { x: number; z: number } => {
+      if (!nearestPred || preys.length === 0) return { x: 0, z: 0 };
+      const predSnap = posSnapshot.get(nearestPred.id)!;
+      const side = slotIdx % 2 === 0 ? 1 : -1;
+
+      // Pick local prey cluster closest to the predator/bait corridor (not just global centroid)
+      let lureTargetX = preyCentroid.x;
+      let lureTargetZ = preyCentroid.z;
+      let bestPreyForLure: LiveAthleteState | null = nearestPrey;
+      let bestLureScore = Infinity;
+      for (const y of preys) {
+        const ySnap = posSnapshot.get(y.id)!;
+        const dSelf = Math.hypot(ySnap.x - selfSnap.x, ySnap.z - selfSnap.z);
+        const dPred = Math.hypot(ySnap.x - predSnap.x, ySnap.z - predSnap.z);
+        const score = dSelf * 0.55 + dPred * 0.45;
+        if (score < bestLureScore) {
+          bestLureScore = score;
+          bestPreyForLure = y;
+        }
+      }
+      if (bestPreyForLure) {
+        const bpSnap = posSnapshot.get(bestPreyForLure.id)!;
+        const cluster = getLocalCluster(preys, bpSnap.x, bpSnap.z, 8.5);
+        lureTargetX = cluster.found ? cluster.x : bpSnap.x;
+        lureTargetZ = cluster.found ? cluster.z : bpSnap.z;
+      }
+
+      // Scout mode (under Let Them Fight): periodic 4.0s probe / 3.0s reset cycle
+      if (isScoutMode) {
+        const cycle = (this.clock + (slotIdx % 3) * 1.1) % 7.0;
+        if (nearestPredDist <= 10.2) {
+          // Predator took the bait -> immediately lure it across the prey cluster!
+          const dx = lureTargetX - selfSnap.x;
+          const dz = lureTargetZ - selfSnap.z;
+          const d = Math.hypot(dx, dz) || 1;
+          const arc = side * 0.28;
+          return {
+            x: (dx / d - (dz / d) * arc) * 1.85,
+            z: (dz / d + (dx / d) * arc) * 1.85,
+          };
+        }
+        if (cycle < 4.0) {
+          // Active scouting probe toward predator flank at safe 11-13m range
+          const dx = predSnap.x - selfSnap.x;
+          const dz = predSnap.z - selfSnap.z;
+          const d = Math.hypot(dx, dz) || 1;
+          const arc = side * 0.45;
+          return {
+            x: (dx / d - (dz / d) * arc) * 1.35,
+            z: (dz / d + (dx / d) * arc) * 1.35,
+          };
+        }
+        return { x: 0, z: 0 };
+      }
+
+      // Full Bait / Sandwich bait_runner lure steering
+      let sx = 0;
+      let sz = 0;
+      if (nearestPredDist > 11.2) {
+        // Approach predator on a fast lateral provocation arc to trigger pursuit safely
+        const dx = predSnap.x - selfSnap.x;
+        const dz = predSnap.z - selfSnap.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const arc = side * 0.42;
+        sx += (dx / d - (dz / d) * arc) * 1.38;
+        sz += (dz / d + (dx / d) * arc) * 1.38;
+      } else {
+        // Actively draw chasing predator squarely across the local prey intercept cluster
+        const pToPreyX = lureTargetX - predSnap.x;
+        const pToPreyZ = lureTargetZ - predSnap.z;
+        const pToPreyLen = Math.hypot(pToPreyX, pToPreyZ) || 1;
+        // Aim just past the prey cluster so the pursuing predator collides directly into prey
+        const aimX = lureTargetX + (pToPreyX / pToPreyLen) * 2.8;
+        const aimZ = lureTargetZ + (pToPreyZ / pToPreyLen) * 2.8;
+        const dx = aimX - selfSnap.x;
+        const dz = aimZ - selfSnap.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const arc = side * 0.24;
+        sx += (dx / d - (dz / d) * arc) * 2.15;
+        sz += (dz / d + (dx / d) * arc) * 2.15;
+
+        // Lateral escape juke if predator closes inside 7.2m so bait runner survives to complete the lure
+        if (nearestPredDist < 7.2) {
+          const awayX = selfSnap.x - predSnap.x;
+          const awayZ = selfSnap.z - predSnap.z;
+          const awayLen = Math.hypot(awayX, awayZ) || 1;
+          const urgent = ((7.2 - nearestPredDist) / 7.2) * 1.35;
+          sx += (awayX / awayLen - (awayZ / awayLen) * side * 0.4) * urgent;
+          sz += (awayZ / awayLen + (awayX / awayLen) * side * 0.4) * urgent;
+        }
+
+        // Pass cleanly beside prey rather than colliding prematurely when restraint is active
+        const dPrey = Math.hypot(lureTargetX - selfSnap.x, lureTargetZ - selfSnap.z) || 1;
+        if (restraint >= 0.25 && dPrey < 3.8) {
+          const sidePush = ((3.8 - dPrey) / 3.8) * 1.7;
+          const pdx = (lureTargetX - selfSnap.x) / dPrey;
+          const pdz = (lureTargetZ - selfSnap.z) / dPrey;
+          sx += -pdz * side * sidePush;
+          sz += pdx * side * sidePush;
+        }
+      }
+      return { x: sx, z: sz };
+    };
 
     for (const a of this.canonicalAthletes) {
       if (!a.alive) {
@@ -659,6 +868,7 @@ export class BattleSimulation {
       const selfSnap = posSnapshot.get(a.id)!;
       const predCount = preCounts[predFaction];
       const preyCount = preCounts[preyFaction];
+      const slotIdx = this.athleteSlotIndex.get(a.id) ?? 0;
 
       let nearestPrey: LiveAthleteState | null = null;
       let nearestPreyDistSq = Infinity;
@@ -702,10 +912,10 @@ export class BattleSimulation {
             nearestPredDistSq = dSq;
             nearestPred = other;
           }
-          // Repulsion field from all predators within 14m
-          if (dSq < 196 && dSq > 0.001) {
+          // Focused repulsion field from predators within 7.7m (keeps immediate danger sharp without regulation stalling)
+          if (dSq < 59.29 && dSq > 0.001) {
             const dist = Math.sqrt(dSq);
-            const strength = Math.pow((14 - dist) / 14, 1.85);
+            const strength = Math.pow((7.7 - dist) / 7.7, 1.75);
             evadeX -= (dx / dist) * strength;
             evadeZ -= (dz / dist) * strength;
           }
@@ -726,6 +936,46 @@ export class BattleSimulation {
       const nearestPreyDist = Math.sqrt(nearestPreyDistSq);
       const nearestPredDist = Math.sqrt(nearestPredDistSq);
 
+      // Measure actual local shielding alignment when both prey and predators are alive:
+      // evaluate the best local shielding prey within 12.5m (or nearest prey if none within 12.5m)
+      if (nearestPrey && nearestPred && preyCount > 0 && predCount > 0) {
+        const pSnap = posSnapshot.get(nearestPred.id)!;
+        let bestAlign = -2;
+        const preysList = aliveByFaction[preyFaction];
+        for (const y of preysList) {
+          const ySnap = posSnapshot.get(y.id)!;
+          if (Math.hypot(ySnap.x - selfSnap.x, ySnap.z - selfSnap.z) > 12.5) continue;
+          const syX = selfSnap.x - ySnap.x;
+          const syZ = selfSnap.z - ySnap.z;
+          const ypX = ySnap.x - pSnap.x;
+          const ypZ = ySnap.z - pSnap.z;
+          const syL = Math.hypot(syX, syZ);
+          const ypL = Math.hypot(ypX, ypZ);
+          if (syL > 0.1 && ypL > 0.1) {
+            const al = (syX * ypX + syZ * ypZ) / (syL * ypL);
+            if (al > bestAlign) bestAlign = al;
+          }
+        }
+        if (bestAlign < -1.5) {
+          const ySnap = posSnapshot.get(nearestPrey.id)!;
+          const syX = selfSnap.x - ySnap.x;
+          const syZ = selfSnap.z - ySnap.z;
+          const ypX = ySnap.x - pSnap.x;
+          const ypZ = ySnap.z - pSnap.z;
+          const syL = Math.hypot(syX, syZ);
+          const ypL = Math.hypot(ypX, ypZ);
+          if (syL > 0.1 && ypL > 0.1) {
+            bestAlign = (syX * ypX + syZ * ypZ) / (syL * ypL);
+          }
+        }
+        if (bestAlign >= -1.01) {
+          this.shieldAlignSum[a.faction] += bestAlign;
+          this.shieldAlignSamples[a.faction] += 1;
+          this.shieldAlignByDocSum[a.faction][doctrine] += bestAlign;
+          this.shieldAlignByDocSamples[a.faction][doctrine] += 1;
+        }
+      }
+
       // Escape tracking for coach learning telemetry
       if (nearestPred !== null && nearestPredDist < 4.6) {
         this.athleteInDanger.add(a.id);
@@ -737,11 +987,11 @@ export class BattleSimulation {
         this.successfulEscapes[a.faction] += 1;
       }
 
-      // Bait engagement tracking: when a predator actively chases our bait runner
+      // Bait engagement tracking: when a predator actively chases our bait runner (works under Bait, Sandwich, & LTF scouts)
       if (
         role === 'bait_runner' &&
         nearestPred !== null &&
-        nearestPredDist <= 11.5 &&
+        nearestPredDist <= 11.8 &&
         preyCount > 0
       ) {
         const predSnap = posSnapshot.get(nearestPred.id)!;
@@ -767,33 +1017,38 @@ export class BattleSimulation {
       const attrClutch = profile.attributes.clutch / 100;
       const outnumbered = preCounts[a.faction] <= 3;
 
-      // Apply coach earlyAggression smoothly during the opening 12 seconds
+      // Apply coach bounded aggression & patience learning smoothly (zero modification to athlete attributes)
+      const coachAggMod = clamp(1 + (coach.learning.aggressionBias ?? 0) * 0.75, 0.82, 1.18);
+      const coachPatienceMod = clamp(1 + (coach.learning.patienceBias ?? 0) * 0.8, 0.82, 1.2);
+
+      // Apply coach earlyAggression smoothly during the opening 11 seconds
       const earlyFactor =
-        this.clock < 12
-          ? 1 + (tactic.earlyAggression - 1) * (1 - this.clock / 12)
+        this.clock < 11
+          ? 1 + (tactic.earlyAggression * coachAggMod - 1) * (1 - this.clock / 11)
           : 1.0;
 
       // Dynamic Prey Preservation Restraint (smooth, non-binary; athletes retain autonomy)
+      const isCrisisPrey = preyCount <= 2 && predCount >= 2;
       let doctrineRestraintScale = 0;
       if (predCount > 0 && preyCount > 0) {
         switch (doctrine) {
           case 'protected_prey':
-            doctrineRestraintScale = 1.0;
+            doctrineRestraintScale = 0.94;
             break;
           case 'living_shield':
-            doctrineRestraintScale = 0.88;
+            doctrineRestraintScale = 0.9;
             break;
           case 'let_them_fight':
-            doctrineRestraintScale = 0.84;
+            doctrineRestraintScale = 0.74;
             break;
           case 'bait':
-            doctrineRestraintScale = 0.68;
+            doctrineRestraintScale = isCrisisPrey ? 0.85 : preyCount <= 3 ? 0.7 : 0.5;
             break;
           case 'sandwich':
-            doctrineRestraintScale = 0.56;
+            doctrineRestraintScale = isCrisisPrey ? 0.84 : preyCount <= 3 ? 0.68 : 0.46;
             break;
           case 'betrayal':
-            doctrineRestraintScale = 0.32;
+            doctrineRestraintScale = predCount >= 2 ? 0.44 : 0.22;
             break;
           default:
             doctrineRestraintScale = 0;
@@ -804,32 +1059,34 @@ export class BattleSimulation {
         predCount > 0 && preyCount > 0
           ? runtime.preyPreservation *
             doctrineRestraintScale *
+            coachPatienceMod *
             clamp(
               0.74 +
                 attrTac * 0.24 +
                 (coach.personality.discipline / 100) * 0.16 -
-                attrAgg * 0.2,
+                attrAgg * 0.2 * coachAggMod,
               0.35,
-              1.12,
+              1.15,
             )
           : 0;
 
-      // Individual autonomy overrides: escape danger or exploit high-value safe openings
+      // Individual autonomy overrides: escape danger or exploit safe openings when prey are abundant
       const escapingThroughPrey =
-        nearestPredDist < 6.4 && nearestPreyDist < 3.4;
+        nearestPredDist < 5.8 && nearestPreyDist < 3.1 && preyCount >= 2;
       const safeOpportunisticStrike =
-        preyCount >= 3 &&
-        nearestPreyDist < 2.8 &&
-        nearestPredDist > 12.0 &&
-        attrAgg > 0.78 &&
-        doctrine !== 'protected_prey';
+        preyCount >= 4 &&
+        nearestPreyDist < 3.4 &&
+        nearestPredDist > 11.0 &&
+        attrAgg > 0.72 &&
+        doctrine !== 'protected_prey' &&
+        doctrine !== 'living_shield';
 
       if (escapingThroughPrey) {
         restraint *= 0.25;
       } else if (safeOpportunisticStrike) {
-        restraint *= 0.35;
-      } else if (runtime.urgency > 0.5 && !(preyCount === 1 && predCount >= 3)) {
-        restraint *= clamp(1 - (runtime.urgency - 0.45) * 0.65, 0.28, 1);
+        restraint *= 0.32;
+      } else if (runtime.urgency > 0.55 && !(preyCount <= 2 && predCount >= 2)) {
+        restraint *= clamp(1 - (runtime.urgency - 0.5) * 0.55, 0.32, 1);
       }
       restraint = clamp(restraint, 0, 1);
       a.strategicRestraint = Number(restraint.toFixed(2));
@@ -839,65 +1096,66 @@ export class BattleSimulation {
       let roleEvadeBoost = 1.0;
       let roleFlankBoost = 1.0;
       if (role === 'endgame_finisher') {
-        roleHuntBoost = 1.38;
+        roleHuntBoost = 1.4;
       } else if (role === 'escape_runner') {
-        roleEvadeBoost = 1.32;
-        roleHuntBoost = 0.65;
+        roleEvadeBoost = 1.3;
+        roleHuntBoost = 0.68;
       } else if (role === 'bait_runner') {
-        roleEvadeBoost = 1.15;
-        roleHuntBoost = 0.55;
+        roleEvadeBoost = 1.12;
+        roleHuntBoost = 0.52;
       } else if (role === 'flanker') {
         roleFlankBoost = 1.32;
       } else if (role === 'formation_anchor') {
         roleEvadeBoost = 1.12;
-        roleHuntBoost = 0.8;
+        roleHuntBoost = 0.82;
       } else if (role === 'pressure_runner') {
-        roleFlankBoost = 1.2;
-        roleHuntBoost = 0.92;
+        roleFlankBoost = 1.24;
+        roleHuntBoost = 0.96;
       } else if (role === 'interceptor') {
-        roleHuntBoost = 1.15;
-        roleFlankBoost = 1.15;
+        roleHuntBoost = 1.18;
+        roleFlankBoost = 1.18;
       }
 
       const huntScale =
         doctrine === 'total_execution'
-          ? 1.45
+          ? 1.5
           : Math.max(0.06, 1 - restraint * 0.92);
 
       const huntUtility =
         nearestPrey !== null
-          ? (22 / (nearestPreyDist + 3.2)) *
+          ? (24 / (nearestPreyDist + 3.0)) *
               tactic.huntWeight *
+              coachAggMod *
               earlyFactor *
-              (0.7 + attrAgg * 0.65) *
+              (0.72 + attrAgg * 0.65) *
               roleHuntBoost *
               huntScale +
-            (dominantDuelist === a.faction ? 3.8 : 0)
+            (dominantDuelist === a.faction ? 4.0 : 0)
           : 0;
 
       // Self-preservation autonomy override when a predator is dangerously close
-      const immediateDangerOverride = nearestPred !== null && nearestPredDist < 5.6;
+      const immediateDangerOverride = nearestPred !== null && nearestPredDist < 5.3;
       const evadeUtility =
         nearestPred !== null
-          ? (18.5 / (nearestPredDist + 1.8)) *
+          ? (16.5 / (nearestPredDist + 1.8)) *
             tactic.evadeWeight *
             roleEvadeBoost *
-            (1.15 - attrAgg * 0.25) *
-            (immediateDangerOverride ? 1.45 : 1.0)
+            (1.12 - attrAgg * 0.24) *
+            (immediateDangerOverride ? 1.5 : 1.0)
           : 0;
 
       const flankUtility =
-        nearestPrey !== null && nearestPreyDist > 5.2 && nearestPreyDist < 24
-          ? 1.45 *
+        nearestPrey !== null && nearestPreyDist > 5.0 && nearestPreyDist < 24
+          ? 1.48 *
             tactic.flankWeight *
             roleFlankBoost *
             attrTac *
-            Math.max(0.15, 1 - restraint * 0.72)
+            Math.max(0.16, 1 - restraint * 0.72)
           : 0;
 
       const regroupUtility =
-        nearbyAllies < 2 && preCounts[a.faction] >= 4 && nearestPredDist < 14
-          ? 1.6 *
+        nearbyAllies < 2 && preCounts[a.faction] >= 4 && nearestPredDist < 12
+          ? 1.5 *
             tactic.cohesionWeight *
             (doctrine === 'scattered_survival' ? 0.1 : 1.0)
           : 0;
@@ -912,13 +1170,13 @@ export class BattleSimulation {
         nearestPrey !== null
       ) {
         aiState = role === 'flanker' && nearestPreyDist > 7 ? 'FLANK' : 'HUNT';
-      } else if (outnumbered && (this.overtimeActive || nearestPreyDist < 7) && restraint < 0.5) {
+      } else if (outnumbered && (this.overtimeActive || nearestPreyDist < 7.5) && restraint < 0.5) {
         aiState = 'CLUTCH_DUEL';
-      } else if (evadeUtility > huntUtility * 1.08 && nearestPredDist < 12.2) {
+      } else if (evadeUtility > huntUtility * 1.18 && nearestPredDist < 7.4) {
         aiState = 'EVADE';
       } else if (regroupUtility > huntUtility && regroupUtility > evadeUtility) {
         aiState = 'REGROUP';
-      } else if (flankUtility > huntUtility * 0.88 && nearestPreyDist > 6.5) {
+      } else if (flankUtility > huntUtility * 0.86 && nearestPreyDist > 6.2) {
         aiState = 'FLANK';
       } else {
         aiState = 'HUNT';
@@ -944,133 +1202,403 @@ export class BattleSimulation {
         const hx = dx / len;
         const hz = dz / len;
 
+        // Suppress direct chase during Betrayal staging while predators still live
+        const betrayalHold =
+          doctrine === 'betrayal' && predCount >= 1
+            ? predCount === 1 && nearestPredDist > 9.5 && preyCount >= 2
+              ? 0.45
+              : 0.14
+            : 1.0;
+
         const directEngageScale =
           doctrine === 'total_execution'
-            ? 1.55
-            : Math.max(0.05, 1 - restraint * 0.94);
+            ? 1.6
+            : Math.max(0.05, 1 - restraint * 0.94) * betrayalHold;
 
+        const urgencyPress = 1 + runtime.urgency * 0.55;
         if (aiState === 'FLANK') {
-          const side = (a.number % 2 === 0 ? 1 : -1) * 0.56;
-          steerX += (hx - hz * side) * (1.2 + huntUtility * 0.24) * directEngageScale;
-          steerZ += (hz + hx * side) * (1.2 + huntUtility * 0.24) * directEngageScale;
+          const side = (slotIdx % 2 === 0 ? 1 : -1) * 0.54;
+          steerX += (hx - hz * side) * (1.35 + huntUtility * 0.28) * urgencyPress * directEngageScale;
+          steerZ += (hz + hx * side) * (1.35 + huntUtility * 0.28) * urgencyPress * directEngageScale;
         } else {
           const huntMult =
             aiState === 'EVADE'
               ? 0.25 * directEngageScale
-              : (1.32 + huntUtility * 0.28) * directEngageScale;
+              : (1.52 + huntUtility * 0.34) * urgencyPress * directEngageScale;
           steerX += hx * huntMult;
           steerZ += hz * huntMult;
         }
 
-        // Active Prey Preservation Standoff: hold fire & avoid accidental kills on critical protected prey
+        // Active Prey Preservation Standoff: prevent accidental premature kills on scarce protected prey
+        const standoffRadius =
+          preyCount <= 2 && predCount >= 2
+            ? 5.8
+            : doctrine === 'living_shield' || doctrine === 'protected_prey'
+              ? 4.9
+              : 4.3;
         if (
-          restraint >= 0.45 &&
-          (preyCount <= 4 || doctrine === 'protected_prey') &&
+          restraint >= 0.48 &&
+          (preyCount <= 3 || doctrine === 'protected_prey' || doctrine === 'living_shield') &&
           !escapingThroughPrey &&
-          nearestPreyDist < 5.0
+          nearestPreyDist < standoffRadius
         ) {
-          const push = ((5.0 - nearestPreyDist) / 5.0) * restraint * 2.15;
-          steerX -= hx * push;
-          steerZ -= hz * push;
+          const push =
+            ((standoffRadius - nearestPreyDist) / standoffRadius) *
+            restraint *
+            (preyCount <= 2 ? 2.85 : 2.25);
+          if (doctrine === 'living_shield' && nearestPred) {
+            // Under Living Shield, slide tangentially around prey rather than bouncing back into predator
+            const pSnap = posSnapshot.get(nearestPred.id)!;
+            const awayPX = selfSnap.x - pSnap.x;
+            const awayPZ = selfSnap.z - pSnap.z;
+            const t1x = -hz;
+            const t1z = hx;
+            const tangSign = t1x * awayPX + t1z * awayPZ >= 0 ? 1 : -1;
+            steerX += (-hx * 0.55 + t1x * tangSign * 0.85) * push;
+            steerZ += (-hz * 0.55 + t1z * tangSign * 0.85) * push;
+          } else {
+            steerX -= hx * push;
+            steerZ -= hz * push;
+          }
         }
       }
 
       // --- B. Indirect Warfare & Role-Specific Tactical Vectors ---
       const predCentroid = centroids[predFaction];
       const preyCentroid = centroids[preyFaction];
+      const preds = aliveByFaction[predFaction];
+      const preys = aliveByFaction[preyFaction];
+      let livingShieldScreened = false;
 
-      if (doctrine === 'sandwich' && preyCount > 0 && predCount > 0 && nearestPrey) {
-        // Herd prey directly toward predator centroid by positioning behind prey relative to predators
-        const preySnap = posSnapshot.get(nearestPrey.id)!;
-        const ax = preySnap.x - predCentroid.x;
-        const az = preySnap.z - predCentroid.z;
-        const aLen = Math.hypot(ax, az) || 1;
-        const herdStandOff = role === 'pressure_runner' ? 4.2 : 5.4;
-        const target = closestPointInHexagon(
-          preySnap.x + (ax / aLen) * herdStandOff,
-          preySnap.z + (az / aLen) * herdStandOff,
-          activeCircumradius,
-          HEX_BOUNDARY_MARGIN + 1.0,
-        );
-        const dx = target.x - selfSnap.x;
-        const dz = target.z - selfSnap.z;
-        const d = Math.hypot(dx, dz) || 1;
-        const w = role === 'pressure_runner' ? 1.55 : 1.05;
-        steerX += (dx / d) * w;
-        steerZ += (dz / d) * w;
+      if (doctrine === 'sandwich' && preyCount > 0 && predCount > 0) {
+        if (role === 'bait_runner') {
+          // Shared role-based bait-lure steering works under Sandwich too!
+          const baitVec = computeBaitRunnerSteering(
+            selfSnap,
+            slotIdx,
+            nearestPred,
+            nearestPredDist,
+            nearestPrey,
+            preys,
+            preyCentroid,
+            restraint,
+            false,
+          );
+          steerX += baitVec.x;
+          steerZ += baitVec.z;
+        } else if (nearestPrey) {
+          // Genuine Prey Herding: position behind prey opposite local predator cluster + cut off escape destination
+          const preySnap = posSnapshot.get(nearestPrey.id)!;
+          const localPred = getLocalCluster(preds, preySnap.x, preySnap.z, 19.0);
+          let predRefX = localPred.found ? localPred.x : predCentroid.x;
+          let predRefZ = localPred.found ? localPred.z : predCentroid.z;
+          if (!localPred.found && preds.length > 0) {
+            let bestPD = Infinity;
+            for (const p of preds) {
+              const ps = posSnapshot.get(p.id)!;
+              const d = Math.hypot(ps.x - preySnap.x, ps.z - preySnap.z);
+              if (d < bestPD) {
+                bestPD = d;
+                predRefX = ps.x;
+                predRefZ = ps.z;
+              }
+            }
+          }
+
+          // Herding axis pointing FROM local predators THROUGH prey (our side behind prey)
+          const ax = preySnap.x - predRefX;
+          const az = preySnap.z - predRefZ;
+          const aLen = Math.hypot(ax, az) || 1;
+          const ux = ax / aLen;
+          const uz = az / aLen;
+
+          // Prey lateral escape component perpendicular to herding axis -> cut off escape destination
+          const vDotAxis = preySnap.vx * ux + preySnap.vz * uz;
+          const latVx = preySnap.vx - ux * vDotAxis;
+          const latVz = preySnap.vz - uz * vDotAxis;
+          const latVLen = Math.hypot(latVx, latVz);
+          const cutX = latVLen > 0.4 ? (latVx / latVLen) * Math.min(2.6, latVLen * 0.42) : 0;
+          const cutZ = latVLen > 0.4 ? (latVz / latVLen) * Math.min(2.6, latVLen * 0.42) : 0;
+
+          const side = slotIdx % 2 === 0 ? 1 : -1;
+          const wingLat = role === 'flanker' ? side * 2.2 : role === 'interceptor' ? side * 1.2 : 0;
+          // Scale herding standoff with restraint: pinch prey toward predators while protecting scarce prey
+          const herdStandOff =
+            role === 'pressure_runner'
+              ? 2.1 + restraint * 2.5
+              : 2.5 + restraint * 2.5;
+
+          let goalX = preySnap.x + ux * herdStandOff + cutX - uz * wingLat;
+          let goalZ = preySnap.z + uz * herdStandOff + cutZ + ux * wingLat;
+
+          // Preserve safe separation from nearest predator when setting up the herd
+          if (nearestPred) {
+            const npSnap = posSnapshot.get(nearestPred.id)!;
+            const gdx = goalX - npSnap.x;
+            const gdz = goalZ - npSnap.z;
+            const gd = Math.hypot(gdx, gdz);
+            const minSafePredClearance = 8.4;
+            if (gd < minSafePredClearance && gd > 0.01) {
+              goalX = npSnap.x + (gdx / gd) * minSafePredClearance;
+              goalZ = npSnap.z + (gdz / gd) * minSafePredClearance;
+            }
+          }
+
+          const target = closestPointInHexagon(
+            goalX,
+            goalZ,
+            activeCircumradius,
+            HEX_BOUNDARY_MARGIN + 1.0,
+          );
+          const dx = target.x - selfSnap.x;
+          const dz = target.z - selfSnap.z;
+          const d = Math.hypot(dx, dz) || 1;
+          const w = (role === 'pressure_runner' ? 1.85 : 1.42) * (1 - runtime.urgency * 0.25);
+          steerX += (dx / d) * w;
+          steerZ += (dz / d) * w;
+        }
       } else if (doctrine === 'living_shield' && preyCount > 0 && predCount > 0) {
-        // Keep prey positioned cleanly between own squad and predators
-        const ax = preyCentroid.x - predCentroid.x;
-        const az = preyCentroid.z - predCentroid.z;
+        // Local-cluster Living Shield: shelter strictly behind best local prey cluster relative to nearest threatening predator
+        const localPred = getLocalCluster(preds, selfSnap.x, selfSnap.z, 15.0);
+        const npSnap = nearestPred ? posSnapshot.get(nearestPred.id)! : null;
+        const predLead = 0.45;
+        const predRefX = npSnap
+          ? localPred.found
+            ? (npSnap.x + npSnap.vx * predLead) * 0.6 + (localPred.x + localPred.vx * predLead) * 0.4
+            : npSnap.x + npSnap.vx * predLead
+          : predCentroid.x;
+        const predRefZ = npSnap
+          ? localPred.found
+            ? (npSnap.z + npSnap.vz * predLead) * 0.6 + (localPred.z + localPred.vz * predLead) * 0.4
+            : npSnap.z + npSnap.vz * predLead
+          : predCentroid.z;
+
+        // Choose best local prey anchor: prefer prey with clean behind-shelter room and unblocked approach
+        let shieldAnchor: LiveAthleteState = nearestPrey ?? preys[0];
+        let bestAnchorScore = -Infinity;
+        for (const y of preys) {
+          const ys = posSnapshot.get(y.id)!;
+          const yLeadX = ys.x + ys.vx * 0.55;
+          const yLeadZ = ys.z + ys.vz * 0.55;
+          const ypX = yLeadX - predRefX;
+          const ypZ = yLeadZ - predRefZ;
+          const ypL = Math.hypot(ypX, ypZ) || 1;
+          const candX = yLeadX + (ypX / ypL) * 5.6;
+          const candZ = yLeadZ + (ypZ / ypL) * 5.6;
+          const candLegal = closestPointInHexagon(
+            candX,
+            candZ,
+            activeCircumradius,
+            HEX_BOUNDARY_MARGIN + 1.2,
+          );
+          const toCandX = candLegal.x - selfSnap.x;
+          const toCandZ = candLegal.z - selfSnap.z;
+          const distToCand = Math.hypot(toCandX, toCandZ) || 1;
+          const candClearanceFromPrey = Math.hypot(candLegal.x - yLeadX, candLegal.z - yLeadZ);
+
+          // Penalize candidate paths that pass straight through the threatening predator
+          let blockPenalty = 0;
+          if (npSnap) {
+            const pRelX = npSnap.x - selfSnap.x;
+            const pRelZ = npSnap.z - selfSnap.z;
+            const along = (pRelX * toCandX + pRelZ * toCandZ) / distToCand;
+            if (along > 0.5 && along < distToCand) {
+              const perp = Math.abs(pRelX * (-toCandZ / distToCand) + pRelZ * (toCandX / distToCand));
+              if (perp < 8.5) {
+                blockPenalty = ((8.5 - perp) / 8.5) * 2.2;
+              }
+            }
+          }
+
+          const syX = selfSnap.x - ys.x;
+          const syZ = selfSnap.z - ys.z;
+          const curAlign = (syX * ypX + syZ * ypZ) / ((Math.hypot(syX, syZ) || 1) * ypL);
+          const score =
+            curAlign * 1.35 -
+            distToCand * 0.1 -
+            blockPenalty +
+            Math.min(5.5, candClearanceFromPrey) * 0.45;
+          if (score > bestAnchorScore) {
+            bestAnchorScore = score;
+            shieldAnchor = y;
+          }
+        }
+        const saSnap = posSnapshot.get(shieldAnchor.id)!;
+        const localPrey = getLocalCluster(preys, saSnap.x, saSnap.z, 7.0);
+        // Lead moving prey cluster so shelter dynamically anticipates direction changes
+        const shieldX =
+          (localPrey.found ? localPrey.x : saSnap.x) +
+          (localPrey.found ? localPrey.vx : saSnap.vx) * 0.58;
+        const shieldZ =
+          (localPrey.found ? localPrey.z : saSnap.z) +
+          (localPrey.found ? localPrey.vz : saSnap.vz) * 0.58;
+
+        const ax = shieldX - predRefX;
+        const az = shieldZ - predRefZ;
         const aLen = Math.hypot(ax, az) || 1;
-        const shelterDist = role === 'formation_anchor' ? 7.6 : 9.0;
-        const target = closestPointInHexagon(
-          preyCentroid.x + (ax / aLen) * shelterDist,
-          preyCentroid.z + (az / aLen) * shelterDist,
+        const ux = ax / aLen;
+        const uz = az / aLen;
+
+        const baseShelter = role === 'formation_anchor' ? 5.0 : role === 'flanker' ? 5.6 : 6.2;
+        const shelterDist = preyCount <= 3 ? Math.max(5.5, baseShelter) : baseShelter;
+        const latSpread = ((slotIdx % 5) - 2) * 0.5;
+
+        let target = closestPointInHexagon(
+          shieldX + ux * shelterDist - uz * latSpread,
+          shieldZ + uz * shelterDist + ux * latSpread,
           activeCircumradius,
-          HEX_BOUNDARY_MARGIN + 1.2,
+          HEX_BOUNDARY_MARGIN + 1.1,
         );
-        const dx = target.x - selfSnap.x;
-        const dz = target.z - selfSnap.z;
+
+        // If hex boundary pushes shelter point too close to prey, pick the tangent side with more room
+        const distTargetToPrey = Math.hypot(target.x - shieldX, target.z - shieldZ);
+        if (distTargetToPrey < 4.2) {
+          const optA = closestPointInHexagon(
+            shieldX - uz * shelterDist + ux * 2.5,
+            shieldZ + ux * shelterDist + uz * 2.5,
+            activeCircumradius,
+            HEX_BOUNDARY_MARGIN + 1.1,
+          );
+          const optB = closestPointInHexagon(
+            shieldX + uz * shelterDist + ux * 2.5,
+            shieldZ - ux * shelterDist + uz * 2.5,
+            activeCircumradius,
+            HEX_BOUNDARY_MARGIN + 1.1,
+          );
+          const dA = Math.hypot(optA.x - shieldX, optA.z - shieldZ);
+          const dB = Math.hypot(optB.x - shieldX, optB.z - shieldZ);
+          target = dA >= dB ? optA : optB;
+        }
+
+        // Check whether self is currently behind the prey cluster or still wrapping around
+        const syX = selfSnap.x - shieldX;
+        const syZ = selfSnap.z - shieldZ;
+        const syLen = Math.hypot(syX, syZ) || 1;
+        const curAlign = (syX * ux + syZ * uz) / syLen;
+        livingShieldScreened = curAlign > 0.35 && syLen < 12.0;
+
+        let goalX = target.x;
+        let goalZ = target.z;
+
+        // If a threatening predator blocks the direct line from self -> shelter, sweep around predator's open flank!
+        let predatorBlocked = false;
+        if (npSnap && !livingShieldScreened) {
+          const toGoalX = goalX - selfSnap.x;
+          const toGoalZ = goalZ - selfSnap.z;
+          const toGoalLen = Math.hypot(toGoalX, toGoalZ) || 1;
+          const gx = toGoalX / toGoalLen;
+          const gz = toGoalZ / toGoalLen;
+          const pRelX = npSnap.x - selfSnap.x;
+          const pRelZ = npSnap.z - selfSnap.z;
+          const along = pRelX * gx + pRelZ * gz;
+          if (along > 0.5 && along < toGoalLen) {
+            const perpSigned = pRelX * -gz + pRelZ * gx;
+            if (Math.abs(perpSigned) < 8.5) {
+              predatorBlocked = true;
+              // Choose flank side away from predator (or with more room inside the hexagon)
+              const opt1 = closestPointInHexagon(
+                npSnap.x + gz * 10.5 + gx * 3.5,
+                npSnap.z - gx * 10.5 + gz * 3.5,
+                activeCircumradius,
+                HEX_BOUNDARY_MARGIN + 1.1,
+              );
+              const opt2 = closestPointInHexagon(
+                npSnap.x - gz * 10.5 + gx * 3.5,
+                npSnap.z + gx * 10.5 + gz * 3.5,
+                activeCircumradius,
+                HEX_BOUNDARY_MARGIN + 1.1,
+              );
+              const clr1 = Math.hypot(opt1.x - npSnap.x, opt1.z - npSnap.z) + (perpSigned >= 0 ? 1.5 : 0);
+              const clr2 = Math.hypot(opt2.x - npSnap.x, opt2.z - npSnap.z) + (perpSigned < 0 ? 1.5 : 0);
+              const chosen = clr1 >= clr2 ? opt1 : opt2;
+              goalX = chosen.x;
+              goalZ = chosen.z;
+            }
+          }
+        }
+
+        if (!predatorBlocked && curAlign < 0.25 && syLen < 10.5) {
+          // Wrap cleanly around the outside of the prey cluster (avoiding radial bounce into predator)
+          const cross = ux * syZ - uz * syX;
+          const wrapSign = cross >= 0 ? 1 : -1;
+          const wrapPoint = closestPointInHexagon(
+            shieldX - uz * wrapSign * (shelterDist + 1.4) + ux * 2.6,
+            shieldZ + ux * wrapSign * (shelterDist + 1.4) + uz * 2.6,
+            activeCircumradius,
+            HEX_BOUNDARY_MARGIN + 1.1,
+          );
+          goalX = wrapPoint.x;
+          goalZ = wrapPoint.z;
+        }
+
+        const dx = goalX - selfSnap.x;
+        const dz = goalZ - selfSnap.z;
         const d = Math.hypot(dx, dz) || 1;
-        const w = role === 'formation_anchor' ? 1.55 : 1.15;
+        const w = role === 'formation_anchor' ? 3.0 : 2.6;
         steerX += (dx / d) * w;
         steerZ += (dz / d) * w;
       } else if (doctrine === 'bait' && preyCount > 0 && predCount > 0) {
         if (role === 'bait_runner' && nearestPred) {
-          const predSnap = posSnapshot.get(nearestPred.id)!;
-          if (nearestPredDist > 10.5) {
-            // Approach predator at slight lateral arc to provoke pursuit
-            const dx = predSnap.x - selfSnap.x;
-            const dz = predSnap.z - selfSnap.z;
-            const d = Math.hypot(dx, dz) || 1;
-            const side = a.number % 2 === 0 ? 0.35 : -0.35;
-            steerX += ((dx / d) - (dz / d) * side) * 1.45;
-            steerZ += ((dz / d) + (dx / d) * side) * 1.45;
-          } else {
-            // Lure chasing predator right across the prey faction's intercept zone
-            const dx = preyCentroid.x - selfSnap.x;
-            const dz = preyCentroid.z - selfSnap.z;
-            const d = Math.hypot(dx, dz) || 1;
-            const arc = a.number % 2 === 0 ? 0.28 : -0.28;
-            steerX += ((dx / d) - (dz / d) * arc) * 1.85;
-            steerZ += ((dz / d) + (dx / d) * arc) * 1.85;
-          }
+          const baitVec = computeBaitRunnerSteering(
+            selfSnap,
+            slotIdx,
+            nearestPred,
+            nearestPredDist,
+            nearestPrey,
+            preys,
+            preyCentroid,
+            restraint,
+            false,
+          );
+          steerX += baitVec.x;
+          steerZ += baitVec.z;
         } else {
-          // Non-bait allies hold defensive posture behind prey
-          const ax = preyCentroid.x - predCentroid.x;
-          const az = preyCentroid.z - predCentroid.z;
+          // Non-bait allies hold cohesive ambush screen behind local prey cluster while bait runners deliver predators
+          const localPred = getLocalCluster(preds, selfSnap.x, selfSnap.z, 17.0);
+          const predRefX = localPred.found ? localPred.x : predCentroid.x;
+          const predRefZ = localPred.found ? localPred.z : predCentroid.z;
+          const anchorSnap = nearestPrey ? posSnapshot.get(nearestPrey.id)! : null;
+          const localPrey = anchorSnap
+            ? getLocalCluster(preys, anchorSnap.x, anchorSnap.z, 9.5)
+            : { x: preyCentroid.x, z: preyCentroid.z, vx: 0, vz: 0, found: false };
+          const screenPreyX = localPrey.found ? localPrey.x : preyCentroid.x;
+          const screenPreyZ = localPrey.found ? localPrey.z : preyCentroid.z;
+          const ax = screenPreyX - predRefX;
+          const az = screenPreyZ - predRefZ;
           const aLen = Math.hypot(ax, az) || 1;
+          const baitAllyDist = 4.4 + restraint * 2.6;
           const target = closestPointInHexagon(
-            preyCentroid.x + (ax / aLen) * 8.4,
-            preyCentroid.z + (az / aLen) * 8.4,
+            preyCentroid.x + (ax / aLen) * baitAllyDist,
+            preyCentroid.z + (az / aLen) * baitAllyDist,
             activeCircumradius,
             HEX_BOUNDARY_MARGIN + 1.2,
           );
           const dx = target.x - selfSnap.x;
           const dz = target.z - selfSnap.z;
           const d = Math.hypot(dx, dz) || 1;
-          steerX += (dx / d) * 1.15;
-          steerZ += (dz / d) * 1.15;
+          const w = 1.1 * (0.55 + restraint * 0.55) * (1 - runtime.urgency * 0.3);
+          steerX += (dx / d) * w;
+          steerZ += (dz / d) * w;
         }
       } else if (doctrine === 'protected_prey' && preyCount > 0 && predCount > 0) {
-        // Maintain safe tactical standoff from prey while monitoring predators
+        // Maintain safe tactical standoff behind prey while preserving critical protectors
         const ax = preyCentroid.x - predCentroid.x;
         const az = preyCentroid.z - predCentroid.z;
         const aLen = Math.hypot(ax, az) || 1;
+        const protDist = 4.2 + restraint * 2.8;
         const target = closestPointInHexagon(
-          preyCentroid.x + (ax / aLen) * 9.2,
-          preyCentroid.z + (az / aLen) * 9.2,
+          preyCentroid.x + (ax / aLen) * protDist,
+          preyCentroid.z + (az / aLen) * protDist,
           activeCircumradius,
           HEX_BOUNDARY_MARGIN + 1.4,
         );
         const dx = target.x - selfSnap.x;
         const dz = target.z - selfSnap.z;
         const d = Math.hypot(dx, dz) || 1;
-        steerX += (dx / d) * 1.35;
-        steerZ += (dz / d) * 1.35;
+        steerX += (dx / d) * (1.2 * (1 - runtime.urgency * 0.35));
+        steerZ += (dz / d) * (1.2 * (1 - runtime.urgency * 0.35));
       } else if (doctrine === 'let_them_fight' && predCount > 0) {
-        // Withdraw from opponent clash zone and conserve stamina
+        // Refined Let Them Fight: temporary tactical withdrawal WITH periodic scouting, baiting & active lateral screening
         const midX =
           preyCount > 0
             ? (predCentroid.x + preyCentroid.x) * 0.5
@@ -1079,41 +1607,116 @@ export class BattleSimulation {
           preyCount > 0
             ? (predCentroid.z + preyCentroid.z) * 0.5
             : predCentroid.z;
-        const dx = selfSnap.x - midX;
-        const dz = selfSnap.z - midZ;
-        const d = Math.hypot(dx, dz) || 1;
-        steerX += (dx / d) * 1.35;
-        steerZ += (dz / d) * 1.35;
-      } else if (doctrine === 'betrayal' && preyCount > 0 && nearestPrey) {
-        // Stage enveloping ambush around prey just before final predator falls
-        const preySnap = posSnapshot.get(nearestPrey.id)!;
-        const dx = preySnap.x - selfSnap.x;
-        const dz = preySnap.z - selfSnap.z;
-        const d = Math.hypot(dx, dz) || 1;
-        const stageRadius = predCount <= 1 ? 2.6 : 4.8;
-        const side = (a.number % 2 === 0 ? 1 : -1) * 0.58;
-        if (d > stageRadius) {
-          steerX += ((dx / d) - (dz / d) * side * 0.5) * 1.35;
-          steerZ += ((dz / d) + (dx / d) * side * 0.5) * 1.35;
+
+        if (role === 'bait_runner' && preyCount > 0 && nearestPred) {
+          const scoutVec = computeBaitRunnerSteering(
+            selfSnap,
+            slotIdx,
+            nearestPred,
+            nearestPredDist,
+            nearestPrey,
+            preys,
+            preyCentroid,
+            restraint,
+            true,
+          );
+          steerX += scoutVec.x;
+          steerZ += scoutVec.z;
+        } else if (role === 'flanker' && preyCount > 0) {
+          // Active lateral screeners: orbit & shift screening angles at mid-range (12-14m) rather than hiding on wall
+          const ax = preyCentroid.x - predCentroid.x;
+          const az = preyCentroid.z - predCentroid.z;
+          const aLen = Math.hypot(ax, az) || 1;
+          const side = slotIdx % 2 === 0 ? 1 : -1;
+          const shift = Math.sin(this.clock * 0.9 + slotIdx) * 3.0;
+          const target = closestPointInHexagon(
+            preyCentroid.x + (ax / aLen) * 8.2 - (az / aLen) * (side * 4.5 + shift),
+            preyCentroid.z + (az / aLen) * 8.2 + (ax / aLen) * (side * 4.5 + shift),
+            activeCircumradius,
+            HEX_BOUNDARY_MARGIN + 1.4,
+          );
+          const dx = target.x - selfSnap.x;
+          const dz = target.z - selfSnap.z;
+          const d = Math.hypot(dx, dz) || 1;
+          steerX += (dx / d) * 1.35;
+          steerZ += (dz / d) * 1.35;
         } else {
-          // Orbit/pinch prey escape lane ready for instant execution
-          steerX += (-(dz / d) * side) * 1.2;
-          steerZ += ((dx / d) * side) * 1.2;
+          // Stamina-conserving core holds dynamic mid-range (11.5-14.5m), pulling inward if drifting too far
+          const dx = selfSnap.x - midX;
+          const dz = selfSnap.z - midZ;
+          const d = Math.hypot(dx, dz) || 1;
+          const desiredRange = 12.5;
+          const side = slotIdx % 2 === 0 ? 1 : -1;
+          const radialSign = d < desiredRange - 1.5 ? 1 : d > desiredRange + 2.2 ? -0.75 : 0.08;
+          steerX += ((dx / d) * radialSign - (dz / d) * side * 0.45) * 1.1;
+          steerZ += ((dz / d) * radialSign + (dx / d) * side * 0.45) * 1.1;
         }
+      } else if (doctrine === 'betrayal' && preyCount > 0 && nearestPrey) {
+        // Safe Endgame Interception Staging: cut off prey's escape direction WITHOUT approaching surviving predators
+        const preySnap = posSnapshot.get(nearestPrey.id)!;
+        // Estimate prey's escape direction (blending current velocity + away from predators)
+        const pSpd = Math.hypot(preySnap.vx, preySnap.vz);
+        let escX = pSpd > 0.4 ? preySnap.vx / pSpd : 0;
+        let escZ = pSpd > 0.4 ? preySnap.vz / pSpd : 0;
+        if (predCount > 0) {
+          const awayPX = preySnap.x - predCentroid.x;
+          const awayPZ = preySnap.z - predCentroid.z;
+          const awayLen = Math.hypot(awayPX, awayPZ) || 1;
+          escX = escX * 0.65 + (awayPX / awayLen) * 0.35;
+          escZ = escZ * 0.65 + (awayPZ / awayLen) * 0.35;
+        }
+        const escLen = Math.hypot(escX, escZ) || 1;
+        escX /= escLen;
+        escZ /= escLen;
+
+        const side = slotIdx % 2 === 0 ? 1 : -1;
+        const stageDist = predCount <= 1 ? 3.5 : 5.2;
+        const latArc = role === 'flanker' ? side * 3.0 : role === 'interceptor' ? side * 1.6 : side * 0.8;
+
+        let interceptX = preySnap.x + escX * stageDist - escZ * latArc;
+        let interceptZ = preySnap.z + escZ * stageDist + escX * latArc;
+
+        // Strictly avoid staging near any surviving predator
+        for (const pr of preds) {
+          const prSnap = posSnapshot.get(pr.id)!;
+          const pdx = interceptX - prSnap.x;
+          const pdz = interceptZ - prSnap.z;
+          const pd = Math.hypot(pdx, pdz);
+          if (pd < 8.8 && pd > 0.01) {
+            interceptX = prSnap.x + (pdx / pd) * 8.8;
+            interceptZ = prSnap.z + (pdz / pd) * 8.8;
+          }
+        }
+
+        const stagePoint = closestPointInHexagon(
+          interceptX,
+          interceptZ,
+          activeCircumradius,
+          HEX_BOUNDARY_MARGIN + 1.1,
+        );
+        const dx = stagePoint.x - selfSnap.x;
+        const dz = stagePoint.z - selfSnap.z;
+        const d = Math.hypot(dx, dz) || 1;
+        steerX += (dx / d) * 1.45;
+        steerZ += (dz / d) * 1.45;
       }
 
       // --- C. Predator Evasion (always respected; amplified under immediate threat & scattered_survival) ---
       const evadeLen = Math.hypot(evadeX, evadeZ);
       if (evadeLen > 0.001) {
-        const evadeMult = immediateDangerOverride
-          ? 2.75
+        const baseEvadeMult = immediateDangerOverride
+          ? 2.8
           : doctrine === 'scattered_survival'
-            ? 2.6
+            ? 2.65
             : aiState === 'EVADE'
-              ? 2.25
+              ? 2.1
               : aiState === 'CLUTCH_DUEL'
-                ? 1.15
-                : 1.25 * tactic.evadeWeight;
+                ? 0.95
+                : 0.92 * tactic.evadeWeight;
+        const evadeMult =
+          livingShieldScreened && !immediateDangerOverride
+            ? baseEvadeMult * 0.52
+            : baseEvadeMult;
         steerX += (evadeX / evadeLen) * evadeMult;
         steerZ += (evadeZ / evadeLen) * evadeMult;
       }
@@ -1149,7 +1752,6 @@ export class BattleSimulation {
       steerZ += wallAvoid.z;
 
       // Rotation-invariant organic juke applied in the athlete's own facing frame
-      const slotIdx = this.athleteSlotIndex.get(a.id) ?? 0;
       const jukePhase =
         hashToUnitFloat(this.seed, 'juke_slot_phase', slotIdx) * Math.PI * 2;
       const fwdJuke = Math.sin(this.clock * 2.3 + jukePhase) * 0.14;
@@ -1165,15 +1767,17 @@ export class BattleSimulation {
       const dirZ = steerMag > 0.001 ? steerZ / steerMag : cosF;
 
       const sprintThreshold =
-        doctrine === 'let_them_fight' && !immediateDangerOverride
-          ? 68
+        doctrine === 'let_them_fight' && !immediateDangerOverride && role !== 'bait_runner'
+          ? 64
           : tactic.sprintThreshold * 0.5;
 
       const wantsSprint =
         immediateDangerOverride ||
-        (aiState === 'EVADE' && nearestPredDist < 8.8) ||
-        (role === 'bait_runner' && nearestPredDist < 10.5) ||
-        (aiState === 'HUNT' && nearestPreyDist < 9.5 && restraint < 0.45) ||
+        (aiState === 'EVADE' && nearestPredDist < 7.8) ||
+        (doctrine === 'living_shield' && !livingShieldScreened && nearestPredDist < 16.5) ||
+        (role === 'bait_runner' && nearestPredDist < 11.5) ||
+        ((role === 'pressure_runner' || role === 'interceptor') && nearestPreyDist < 12.2 && restraint < 0.68) ||
+        (aiState === 'HUNT' && nearestPreyDist < 12.0 && restraint < 0.64) ||
         aiState === 'CLUTCH_DUEL' ||
         doctrine === 'total_execution' ||
         dominantDuelist === a.faction;
@@ -1192,12 +1796,18 @@ export class BattleSimulation {
       const sprintBonus = a.sprinting ? 1.24 : 1.0;
       const clutchBonus =
         outnumbered || this.overtimeActive ? 1 + attrClutch * 0.08 : 1.0;
+      const activeClosingBonus =
+        (aiState === 'HUNT' || aiState === 'CLUTCH_DUEL') &&
+        nearestPreyDist < 12.2 &&
+        restraint < 0.48
+          ? 1.082 + runtime.urgency * 0.09
+          : 1.0;
       const pursuitLockBonus =
         dominantDuelist === a.faction
           ? 1.28
           : doctrine === 'total_execution'
-            ? 1.1
-            : 1.0;
+            ? 1.14
+            : activeClosingBonus;
       const targetSpeed = baseSpeed * sprintBonus * clutchBonus * pursuitLockBonus;
 
       const accel = 5.5 + (profile.attributes.agility / 100) * 7.5;
@@ -1240,6 +1850,99 @@ export class BattleSimulation {
       }
     }
 
+    // 1b. Measure ACTUAL Sandwich herding effectiveness per pressured prey athlete:
+    // only counts prey genuinely pressured from BEHIND relative to predators, measuring exact fraction driven toward predators
+    for (const f of FACTION_LIST) {
+      if (this.coachRuntime[f].doctrine !== 'sandwich') continue;
+      const preyF = FACTIONS[f].prey;
+      const predF = FACTIONS[f].predator;
+      const ownList = aliveByFaction[f];
+      const preyList = aliveByFaction[preyF];
+      const predList = aliveByFaction[predF];
+      if (ownList.length === 0 || preyList.length === 0 || predList.length === 0) {
+        continue;
+      }
+
+      for (const y of preyList) {
+        // Find nearest predator to this prey
+        let nearestP: LiveAthleteState | null = null;
+        let dPY = Infinity;
+        for (const p of predList) {
+          const d = Math.hypot(p.x - y.x, p.z - y.z);
+          if (d < dPY) {
+            dPY = d;
+            nearestP = p;
+          }
+        }
+        if (!nearestP || dPY <= 0.1) continue;
+
+        // Verify at least one Sandwich athlete is actually positioned BEHIND this prey relative to its predator
+        const ypX = (y.x - nearestP.x) / dPY;
+        const ypZ = (y.z - nearestP.z) / dPY;
+        let behindPressured = false;
+        for (const o of ownList) {
+          const oyX = o.x - y.x;
+          const oyZ = o.z - y.z;
+          const d = Math.hypot(oyX, oyZ);
+          if (d <= 10.5 && d > 0.1) {
+            const behindAlign = (oyX * ypX + oyZ * ypZ) / d;
+            if (behindAlign > 0.3) {
+              behindPressured = true;
+              break;
+            }
+          }
+        }
+        if (!behindPressured) continue;
+
+        this.herdingPressuredTicks[f] += 1;
+        const ySpd = Math.hypot(y.vx, y.vz);
+        const toPX = -ypX;
+        const toPZ = -ypZ;
+        const closingRate = y.vx * toPX + y.vz * toPZ;
+        const dotAlign = ySpd > 0.4 ? closingRate / ySpd : 0;
+        if (closingRate > 0.75 && dotAlign > 0.3) {
+          this.herdingEffectiveTicks[f] += 1;
+          this.herdingClosureMeters[f] += closingRate * dt;
+        }
+      }
+    }
+
+    // 1c. Observation-only Active Play Engagement Monitor + Interaction-Chain Tracking
+    const postMoveSnap = new Map<string, AthletePosSnap>();
+    for (const a of this.canonicalAthletes) {
+      postMoveSnap.set(a.id, { x: a.x, z: a.z, vx: a.vx, vz: a.vz });
+    }
+    const monitorContexts = {} as Record<FactionId, MonitorFactionContext>;
+    for (const f of FACTION_LIST) {
+      const rt = this.coachRuntime[f];
+      const preyF = FACTIONS[f].prey;
+      const predF = FACTIONS[f].predator;
+      const distPP =
+        preCounts[preyF] > 0 && preCounts[predF] > 0
+          ? Math.hypot(
+              centroids[preyF].x - centroids[predF].x,
+              centroids[preyF].z - centroids[predF].z,
+            )
+          : HEX_CIRCUMRADIUS * 2;
+      monitorContexts[f] = {
+        doctrine: rt.doctrine,
+        preyPreservation: rt.preyPreservation,
+        predatorThreat: rt.predatorThreat,
+        ownCount: preCounts[f],
+        predCount: preCounts[predF],
+        preyCount: preCounts[preyF],
+        distPreyToPred: distPP,
+      };
+    }
+    this.activePlayTracker.observeTick(
+      this.clock,
+      dt,
+      Math.max(0, this.clock - this.lastElimTime),
+      this.canonicalAthletes,
+      postMoveSnap,
+      monitorContexts,
+    );
+
     // 2. TWO-STAGE SIMULTANEOUS COLLISION RESOLUTION (cyclic RPS unchanged)
     const newEliminations = this.resolveCollisionsTwoStage(
       preCounts,
@@ -1247,6 +1950,9 @@ export class BattleSimulation {
     );
 
     if (newEliminations.length > 0) {
+      if (this.timeToFirstElimination === null) {
+        this.timeToFirstElimination = Number(this.clock.toFixed(2));
+      }
       this.lastElimTime = this.clock;
       this.needsCoachEval = true;
     }
@@ -1430,6 +2136,46 @@ export class BattleSimulation {
 
     // Post-resolution faction counts & simultaneous faction wipeout tracking
     const postCounts = this.getAliveCounts();
+
+    // Emit elimination events first so Indirect Assist chains link to exact eliminationEventId
+    const newEliminations: EliminationEvent[] = [];
+    for (const { attacker, victim } of resolved) {
+      const wasClutch =
+        preCounts[attacker.faction] <= 3 || this.overtimeActive;
+      this.crowdHype = Math.min(
+        100,
+        this.crowdHype + (postCounts[victim.faction] === 0 ? 28 : 11),
+      );
+      this.elimCounter += 1;
+      const elimId = `${this.matchId}_e${this.elimCounter}`;
+
+      // Evaluate documented physical interaction chains for Indirect Assist attribution (no fantasy scoring changes!)
+      this.activePlayTracker.evaluateEliminationForIndirectAssist(
+        this.clock,
+        elimId,
+        attacker,
+        victim,
+      );
+
+      const ev: EliminationEvent = {
+        id: elimId,
+        time: this.clock,
+        killerId: attacker.id,
+        killerName: attacker.name,
+        killerFaction: attacker.faction,
+        victimId: victim.id,
+        victimName: victim.name,
+        victimFaction: victim.faction,
+        x: victim.x,
+        z: victim.z,
+        wasClutch,
+        killerMatchElims: attacker.matchElims,
+        remainingCounts: { ...postCounts },
+      };
+      this.eliminationsLog.push(ev);
+      newEliminations.push(ev);
+    }
+
     const wipedThisTick: FactionId[] = [];
     for (const f of FACTION_LIST) {
       if (preCounts[f] > 0 && postCounts[f] === 0) {
@@ -1454,6 +2200,7 @@ export class BattleSimulation {
         // Check Premature Prey Wipeout: orphan eliminated its own prey while >= 2 predators still survive
         if (postCounts[orphan] > 0 && postCounts[beneficiary] >= 2) {
           this.prematurePreyWipeouts.add(orphan);
+          this.prematureWipeoutDoctrine[orphan] = this.coachRuntime[orphan].doctrine;
           if (this.betrayalEnteredAt[orphan] !== undefined) {
             this.betrayalTimingScore[orphan] = clamp(
               this.betrayalTimingScore[orphan] - 0.8,
@@ -1469,16 +2216,12 @@ export class BattleSimulation {
           });
         }
 
-        // Check Facilitated Predator Wipeout & well-timed Betrayal
+        // Fixed Facilitated Predator Wipeout rule:
+        // Award ONLY if beneficiary earned >= 1 attributed Indirect Assist against the wiped predator faction
+        // (replaces the old win-collinear indirectTicks >= 20 rule).
         if (postCounts[beneficiary] > 0) {
-          const indirectTicks =
-            this.doctrineTicks[beneficiary].sandwich +
-            this.doctrineTicks[beneficiary].living_shield +
-            this.doctrineTicks[beneficiary].bait +
-            this.doctrineTicks[beneficiary].protected_prey +
-            this.doctrineTicks[beneficiary].let_them_fight +
-            this.doctrineTicks[beneficiary].betrayal;
-          if (indirectTicks >= 20) {
+          const genuineAssists = this.activePlayTracker.indirectAssists[beneficiary];
+          if (genuineAssists >= 1) {
             this.predatorWipeFacilitated.add(beneficiary);
           }
           const bTime = this.betrayalEnteredAt[beneficiary];
@@ -1491,36 +2234,6 @@ export class BattleSimulation {
           }
         }
       }
-    }
-
-    // Emit elimination events with accurate post-tick remaining counts
-    const newEliminations: EliminationEvent[] = [];
-    for (const { attacker, victim } of resolved) {
-      const wasClutch =
-        preCounts[attacker.faction] <= 3 || this.overtimeActive;
-      this.crowdHype = Math.min(
-        100,
-        this.crowdHype + (postCounts[victim.faction] === 0 ? 28 : 11),
-      );
-      this.elimCounter += 1;
-
-      const ev: EliminationEvent = {
-        id: `${this.matchId}_e${this.elimCounter}`,
-        time: this.clock,
-        killerId: attacker.id,
-        killerName: attacker.name,
-        killerFaction: attacker.faction,
-        victimId: victim.id,
-        victimName: victim.name,
-        victimFaction: victim.faction,
-        x: victim.x,
-        z: victim.z,
-        wasClutch,
-        killerMatchElims: attacker.matchElims,
-        remainingCounts: { ...postCounts },
-      };
-      this.eliminationsLog.push(ev);
-      newEliminations.push(ev);
     }
 
     return newEliminations;
@@ -1597,6 +2310,25 @@ export class BattleSimulation {
       scissors: this.openingDoctrines.scissors,
     };
 
+    const herdingEffectiveness: Record<FactionId, number> = {
+      rock: 0,
+      paper: 0,
+      scissors: 0,
+    };
+    const shieldingAlignment: Record<FactionId, number> = {
+      rock: 0,
+      paper: 0,
+      scissors: 0,
+    };
+    const shieldingAlignmentByDoctrine: Record<
+      FactionId,
+      Partial<Record<StrategicDoctrineId, number>>
+    > = {
+      rock: {},
+      paper: {},
+      scissors: {},
+    };
+
     for (const f of FACTION_LIST) {
       let bestDoc = this.openingDoctrines[f];
       let bestTicks = -1;
@@ -1606,8 +2338,28 @@ export class BattleSimulation {
           bestTicks = ticks;
           bestDoc = d;
         }
+        const docSamples = this.shieldAlignByDocSamples[f][d];
+        if (docSamples > 0) {
+          shieldingAlignmentByDoctrine[f][d] = Number(
+            (this.shieldAlignByDocSum[f][d] / docSamples).toFixed(3),
+          );
+        }
       }
       primaryDoctrine[f] = bestDoc;
+      herdingEffectiveness[f] =
+        this.herdingPressuredTicks[f] > 0
+          ? Number(
+              (
+                this.herdingEffectiveTicks[f] / this.herdingPressuredTicks[f]
+              ).toFixed(3),
+            )
+          : 0;
+      shieldingAlignment[f] =
+        this.shieldAlignSamples[f] > 0
+          ? Number(
+              (this.shieldAlignSum[f] / this.shieldAlignSamples[f]).toFixed(3),
+            )
+          : 0;
     }
 
     return {
@@ -1628,8 +2380,30 @@ export class BattleSimulation {
         scissors: { ...this.doctrineLosses.scissors },
       },
       firstEliminatedFaction: this.factionEliminationOrder[0] ?? null,
+      timeToFirstEliminationSeconds: this.timeToFirstElimination,
       prematurePreyWipeouts: [...this.prematurePreyWipeouts],
+      prematureWipeoutDoctrine: { ...this.prematureWipeoutDoctrine },
       predatorWipeFacilitated: [...this.predatorWipeFacilitated],
+      indirectAssists: { ...this.activePlayTracker.indirectAssists },
+      indirectAssistsByDoctrine: {
+        rock: { ...this.activePlayTracker.indirectAssistsByDoctrine.rock },
+        paper: { ...this.activePlayTracker.indirectAssistsByDoctrine.paper },
+        scissors: { ...this.activePlayTracker.indirectAssistsByDoctrine.scissors },
+      },
+      indirectAssistRecords: this.activePlayTracker.indirectAssistRecords.map(
+        (r) => ({ ...r }),
+      ),
+      herdingEffectiveness,
+      herdingPressuredTicks: { ...this.herdingPressuredTicks },
+      herdingClosureMeters: {
+        rock: Number(this.herdingClosureMeters.rock.toFixed(2)),
+        paper: Number(this.herdingClosureMeters.paper.toFixed(2)),
+        scissors: Number(this.herdingClosureMeters.scissors.toFixed(2)),
+      },
+      shieldingAlignment,
+      shieldingAlignmentByDoctrine,
+      activePlay: this.activePlayTracker.getActivePlaySummary(),
+      refereeEvents: this.activePlayTracker.refereeEvents.map((e) => ({ ...e })),
       successfulBaits: { ...this.successfulBaits },
       successfulEscapes: { ...this.successfulEscapes },
       failedFormationChanges: { ...this.failedFormationChanges },

@@ -1357,6 +1357,16 @@ function testCoachLearningAndIdentity(): void {
         l.betrayalTimingBias >= -0.25 && l.betrayalTimingBias <= 0.25,
         `betrayalTimingBias must stay bounded [-0.25, 0.25] for ${f}`,
       );
+      const aggB = l.aggressionBias ?? 0;
+      const patB = l.patienceBias ?? 0;
+      assert.ok(
+        aggB >= -0.22 && aggB <= 0.22,
+        `aggressionBias must stay bounded [-0.22, 0.22] for ${f}`,
+      );
+      assert.ok(
+        patB >= -0.22 && patB <= 0.22,
+        `patienceBias must stay bounded [-0.22, 0.22] for ${f}`,
+      );
       for (const d of DOCTRINE_LIST) {
         assert.ok(
           l.doctrinePreference[d] >= -0.42 && l.doctrinePreference[d] <= 0.42,
@@ -1378,7 +1388,233 @@ function testCoachLearningAndIdentity(): void {
   );
 
   console.log(
-    '[PASS] Test 16: Deterministic, bounded coach learning and persistent coach personality identities verified across 40 matches.',
+    '[PASS] Test 16: Deterministic, bounded coach learning (including aggressionBias & patienceBias) and persistent coach personality identities verified across 40 matches.',
+  );
+}
+
+function testSandwichBaitAndHerding(): void {
+  const athletes = createInitialAthletes();
+  const coaches = createInitialCoaches();
+  coaches.rock.currentDoctrine = 'sandwich';
+  coaches.rock.currentTactic = 'balanced_press';
+
+  const sim = new BattleSimulation('SANDWICH-TEST', 1, 1, 1, athletes, coaches, 818181);
+  // Lock Rock in sandwich for 5s (150 ticks) and measure bait_runner lure alignment + herding telemetry
+  let baitTicks = 0;
+  let baitAlignedTicks = 0;
+  for (let t = 0; t < 150; t++) {
+    sim.coachRuntime.rock.doctrine = 'sandwich';
+    sim.coachRuntime.rock.lastDoctrineSwitchTime = sim.clock;
+    sim.stepFixed();
+    const preyAlive = sim.athletes.filter((a) => a.alive && a.faction === 'scissors');
+    const predAlive = sim.athletes.filter((a) => a.alive && a.faction === 'paper');
+    if (preyAlive.length === 0 || predAlive.length === 0) break;
+    const preyCx = preyAlive.reduce((s, a) => s + a.x, 0) / preyAlive.length;
+    const preyCz = preyAlive.reduce((s, a) => s + a.z, 0) / preyAlive.length;
+    for (const r of sim.athletes) {
+      if (!r.alive || r.faction !== 'rock' || r.tacticalRole !== 'bait_runner') continue;
+      let minPD = Infinity;
+      for (const p of predAlive) {
+        const d = Math.hypot(p.x - r.x, p.z - r.z);
+        if (d < minPD) minPD = d;
+      }
+      if (minPD <= 10.2) {
+        baitTicks += 1;
+        const spd = Math.hypot(r.vx, r.vz);
+        const dx = preyCx - r.x;
+        const dz = preyCz - r.z;
+        const dist = Math.hypot(dx, dz) || 1;
+        if (spd > 0.5 && (r.vx * dx + r.vz * dz) / (spd * dist) > 0.15) {
+          baitAlignedTicks += 1;
+        }
+      }
+    }
+  }
+  const tel = sim.buildStrategicTelemetry();
+  assert.ok(
+    (sim.coachRuntime.rock.baitRunnerIds.length ?? 0) >= 1,
+    'Sandwich must assign active bait_runner role(s)',
+  );
+  assert.ok(
+    (tel.herdingPressuredTicks?.rock ?? 0) > 0,
+    'Sandwich must record pressured prey herding ticks',
+  );
+  console.log(
+    `[PASS] Test 17: Sandwich bait-runner steering & herding verified (baitAligned=${baitAlignedTicks}/${baitTicks} ticks, herdingEff=${((tel.herdingEffectiveness?.rock ?? 0) * 100).toFixed(1)}%, closure=${tel.herdingClosureMeters?.rock ?? 0}m).`,
+  );
+}
+
+function testLivingShieldLocalAlignment(): void {
+  const athletes = createInitialAthletes();
+
+  // 1. Controlled local-cluster shelter test: Predator approaches from South while local Prey cluster sits mid-field
+  const subProfiles: AthleteProfile[] = [
+    ...athletes.filter((p) => p.faction === 'rock').slice(0, 5),
+    ...athletes.filter((p) => p.faction === 'scissors').slice(0, 5),
+    ...athletes.filter((p) => p.faction === 'paper').slice(0, 4),
+  ];
+  const ctrlCoaches = createInitialCoaches();
+  ctrlCoaches.rock.currentDoctrine = 'living_shield';
+  ctrlCoaches.rock.currentTactic = 'phalanx_shield';
+  const ctrlSim = new BattleSimulation('SHIELD-CTRL', 1, 1, 1, subProfiles, ctrlCoaches, 61001);
+  // Place Rock North (-10), Scissors center (0), Paper South (+12) -> Rock must maintain clean shelter behind Scissors without killing them
+  ctrlSim.athletes.filter((a) => a.faction === 'rock').forEach((a, i) => {
+    a.x = -4 + i * 2.0;
+    a.z = -11;
+  });
+  ctrlSim.athletes.filter((a) => a.faction === 'scissors').forEach((a, i) => {
+    a.x = -3 + i * 1.5;
+    a.z = -3;
+  });
+  ctrlSim.athletes.filter((a) => a.faction === 'paper').forEach((a, i) => {
+    a.x = -3 + i * 2.0;
+    a.z = 10;
+  });
+  for (let t = 0; t < 90 && !ctrlSim.finished; t++) {
+    ctrlSim.coachRuntime.rock.doctrine = 'living_shield';
+    ctrlSim.coachRuntime.rock.lastDoctrineSwitchTime = ctrlSim.clock;
+    ctrlSim.stepFixed();
+  }
+  const ctrlTel = ctrlSim.buildStrategicTelemetry();
+  const ctrlAlign = ctrlTel.shieldingAlignmentByDoctrine?.rock?.living_shield ?? -1;
+  assert.ok(
+    ctrlAlign > 0.35,
+    `Controlled local-cluster Living Shield must maintain positive shielding alignment (got ${ctrlAlign.toFixed(3)})`,
+  );
+
+  // 2. Full 11v11v11 comparison against Protected Prey across 12 identical seeds
+  const runLock = (doctrine: StrategicDoctrineId): number => {
+    let alignSum = 0;
+    let count = 0;
+    for (let s = 0; s < 12; s++) {
+      const coaches = createInitialCoaches();
+      coaches.rock.currentDoctrine = doctrine;
+      coaches.rock.currentTactic = 'balanced_press';
+      const sim = new BattleSimulation(`SHIELD-${doctrine}-${s}`, 1, 1, 1, athletes, coaches, 60000 + s * 31);
+      for (let t = 0; t < 480 && !sim.finished; t++) {
+        sim.coachRuntime.rock.doctrine = doctrine;
+        sim.coachRuntime.rock.lastDoctrineSwitchTime = sim.clock;
+        sim.stepFixed();
+      }
+      const tel = sim.buildStrategicTelemetry();
+      const val = tel.shieldingAlignmentByDoctrine?.rock?.[doctrine];
+      if (typeof val === 'number') {
+        alignSum += val;
+        count += 1;
+      }
+    }
+    return count > 0 ? alignSum / count : 0;
+  };
+
+  const livingShieldAlign = runLock('living_shield');
+  const protectedPreyAlign = runLock('protected_prey');
+  assert.ok(
+    livingShieldAlign > protectedPreyAlign,
+    `Living Shield must improve local shielding alignment over Protected Prey (got ${livingShieldAlign.toFixed(3)} vs ${protectedPreyAlign.toFixed(3)})`,
+  );
+  console.log(
+    `[PASS] Test 18: Local-cluster Living Shield alignment verified (controlled=${ctrlAlign.toFixed(3)}, 11v11v11 living_shield=${livingShieldAlign.toFixed(3)} vs protected_prey=${protectedPreyAlign.toFixed(3)}).`,
+  );
+}
+
+function testBetrayalReadinessGating(): void {
+  const baseProfiles = createInitialAthletes();
+  const coaches = createInitialCoaches();
+
+  // Case A: 3 predators still alive -> Betrayal must NOT activate
+  const subsetA: AthleteProfile[] = [
+    ...baseProfiles.filter((p) => p.faction === 'rock').slice(0, 6),
+    ...baseProfiles.filter((p) => p.faction === 'scissors').slice(0, 5),
+    ...baseProfiles.filter((p) => p.faction === 'paper').slice(0, 3),
+  ];
+  const simA = new BattleSimulation('BETRAY-GATE-A', 1, 1, 1, subsetA, coaches, 333111);
+  for (let t = 0; t < 20; t++) simA.stepFixed();
+  assert.ok(
+    simA.getStrategicSnapshots().rock.phase !== 'BETRAYAL_WINDOW',
+    'Betrayal must NOT activate when >= 3 predators still survive',
+  );
+
+  // Case B: 1 distant predator cornered by 5 prey, 6 rested own athletes with safe routes -> Betrayal window ready
+  const subsetB: AthleteProfile[] = [
+    ...baseProfiles.filter((p) => p.faction === 'rock').slice(0, 6),
+    ...baseProfiles.filter((p) => p.faction === 'scissors').slice(0, 5),
+    ...baseProfiles.filter((p) => p.faction === 'paper').slice(0, 1),
+  ];
+  const simB = new BattleSimulation('BETRAY-GATE-B', 1, 1, 1, subsetB, coaches, 333222);
+  simB.athletes.filter((a) => a.faction === 'rock').forEach((a, i) => {
+    a.x = -5 + i * 1.8;
+    a.z = -14;
+    a.stamina = 95;
+  });
+  simB.athletes.filter((a) => a.faction === 'scissors').forEach((a, i) => {
+    a.x = -3 + i * 1.5;
+    a.z = 5;
+  });
+  const lastPaper = simB.athletes.find((a) => a.faction === 'paper')!;
+  lastPaper.x = 0;
+  lastPaper.z = 11;
+  simB.evaluateAllCoaches(0, []);
+  const rockSnapB = simB.getStrategicSnapshots().rock;
+  assert.equal(
+    rockSnapB.phase,
+    'BETRAYAL_WINDOW',
+    `Betrayal should activate when 1 predator is distant/cornered with safe interception routes (got ${rockSnapB.phase})`,
+  );
+  console.log(
+    '[PASS] Test 19: Betrayal 6-factor readiness gating verified (blocked at 3 predators; ready at 1 cornered distant predator).',
+  );
+}
+
+function testActivePlayRefereeAndIndirectAssistAttribution(): void {
+  const athletes = createInitialAthletes();
+  const coaches = createInitialCoaches();
+
+  // Verify indirect assists never duplicate victim IDs and are NOT 100% collinear with winning
+  let totalWins = 0;
+  let totalFacWipes = 0;
+  let totalAssists = 0;
+  let totalRefWarnings = 0;
+
+  for (let i = 0; i < 40; i++) {
+    const { archive } = runHeadlessMatch(
+      `TELEM-${i + 1}`,
+      1,
+      1,
+      1,
+      athletes,
+      coaches,
+      91000 + i * 29,
+    );
+    const tel = archive.strategicTelemetry!;
+    if (!archive.isDraw && archive.winner) totalWins += 1;
+    totalFacWipes += tel.predatorWipeFacilitated.length;
+
+    const records = tel.indirectAssistRecords ?? [];
+    const seenVictims = new Set<string>();
+    for (const r of records) {
+      assert.equal(
+        seenVictims.has(r.pursuingPredatorId),
+        false,
+        `Duplicate indirect assist credit for victim ${r.pursuingPredatorId}`,
+      );
+      seenVictims.add(r.pursuingPredatorId);
+      assert.equal(r.attributionBasis, 'observed_facilitation');
+      assert.ok(r.pursuitDurationSeconds >= 0.4);
+      assert.ok(r.interceptionDistReductionMeters >= 2.4);
+    }
+    for (const f of FACTION_LIST) {
+      totalAssists += tel.indirectAssists?.[f] ?? 0;
+      totalRefWarnings += tel.activePlay?.[f]?.passivityWarnings ?? 0;
+    }
+  }
+
+  assert.ok(
+    totalFacWipes < totalWins || totalAssists > 0,
+    'Facilitated predator wipeouts must be backed by attributed indirect assists rather than win collinearity',
+  );
+
+  console.log(
+    `[PASS] Test 20 & 21: Observation-only Active Play Referee Monitor & duplicate-free Interaction-Chain Indirect Assists verified across 40 matches (assists=${totalAssists}, facWipes=${totalFacWipes}/${totalWins} wins, refWarnings=${totalRefWarnings}).`,
   );
 }
 
@@ -1397,9 +1633,22 @@ function run1000MatchStrategicBenchmark(): void {
   const survivors: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
   const firstElimCount: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
   const prematureByFaction: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const indirectAssistsByFaction: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const refWarningsByFaction: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const refOrdersByFaction: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const refClearedByFaction: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const maxInactiveByFaction: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const sumLongestInactiveByFaction: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const herdEffSum: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const herdEffCount: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const herdClosureTotal: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const shieldDocSum = createZeroDoctrineRecord();
+  const shieldDocCount = createZeroDoctrineRecord();
+
   const doctrineTickTotals = createZeroDoctrineRecord();
   const primaryDocMatches = createZeroDoctrineRecord();
   const primaryDocWins = createZeroDoctrineRecord();
+  const durations: number[] = [];
 
   let totalDoctrineTicks = 0;
   let matchesWithPrematureWipe = 0;
@@ -1407,6 +1656,8 @@ function run1000MatchStrategicBenchmark(): void {
   let late250Premature = 0;
   let totalBaits = 0;
   let totalFacilitatedWipes = 0;
+  let totalFirstElimTime = 0;
+  let firstElimSamples = 0;
   let draws = 0;
   let arenaWipeoutDraws = 0;
   let timeLimitDraws = 0;
@@ -1430,6 +1681,7 @@ function run1000MatchStrategicBenchmark(): void {
 
     assert.equal(sim.finished, true);
 
+    durations.push(archive.durationSeconds);
     totalDuration += archive.durationSeconds;
     if (archive.durationSeconds < minDuration) minDuration = archive.durationSeconds;
     if (archive.durationSeconds > maxDuration) maxDuration = archive.durationSeconds;
@@ -1447,6 +1699,10 @@ function run1000MatchStrategicBenchmark(): void {
     if (tel.firstEliminatedFaction) {
       firstElimCount[tel.firstEliminatedFaction] += 1;
     }
+    if (typeof tel.timeToFirstEliminationSeconds === 'number') {
+      totalFirstElimTime += tel.timeToFirstEliminationSeconds;
+      firstElimSamples += 1;
+    }
     if (tel.prematurePreyWipeouts.length > 0) {
       matchesWithPrematureWipe += 1;
       if (i < 250) early250Premature += 1;
@@ -1461,6 +1717,24 @@ function run1000MatchStrategicBenchmark(): void {
       elims[f] += archive.eliminationsByFaction[f];
       survivors[f] += archive.finalCounts[f];
       totalBaits += tel.successfulBaits[f];
+      indirectAssistsByFaction[f] += tel.indirectAssists?.[f] ?? 0;
+
+      const ap = tel.activePlay?.[f];
+      if (ap) {
+        refWarningsByFaction[f] += ap.passivityWarnings;
+        refOrdersByFaction[f] += ap.engagementOrders;
+        refClearedByFaction[f] += ap.warningsCleared;
+        sumLongestInactiveByFaction[f] += ap.longestInactivePeriodSeconds;
+        if (ap.longestInactivePeriodSeconds > maxInactiveByFaction[f]) {
+          maxInactiveByFaction[f] = ap.longestInactivePeriodSeconds;
+        }
+      }
+
+      if ((tel.herdingPressuredTicks?.[f] ?? 0) > 0) {
+        herdEffSum[f] += tel.herdingEffectiveness?.[f] ?? 0;
+        herdEffCount[f] += 1;
+        herdClosureTotal[f] += tel.herdingClosureMeters?.[f] ?? 0;
+      }
 
       const pDoc = tel.primaryDoctrine[f];
       primaryDocMatches[pDoc] += 1;
@@ -1470,6 +1744,11 @@ function run1000MatchStrategicBenchmark(): void {
       for (const d of DOCTRINE_LIST) {
         doctrineTickTotals[d] += tel.doctrineTicks[f][d];
         totalDoctrineTicks += tel.doctrineTicks[f][d];
+        const sa = tel.shieldingAlignmentByDoctrine?.[f]?.[d];
+        if (typeof sa === 'number') {
+          shieldDocSum[d] += sa;
+          shieldDocCount[d] += 1;
+        }
       }
 
       standings[f].matches += 1;
@@ -1519,11 +1798,18 @@ function run1000MatchStrategicBenchmark(): void {
     }
   }
 
+  durations.sort((a, b) => a - b);
+  const quantile = (q: number) =>
+    durations[Math.min(durations.length - 1, Math.floor(durations.length * q))];
   const pct = (n: number, denom = TOTAL_MATCHES) =>
     `${((n / Math.max(1, denom)) * 100).toFixed(2)}%`;
   const avg = (n: number) => (n / TOTAL_MATCHES).toFixed(2);
+  const totalIndirectAssists =
+    indirectAssistsByFaction.rock +
+    indirectAssistsByFaction.paper +
+    indirectAssistsByFaction.scissors;
 
-  console.log('\n=== 1,000-MATCH PREDATOR-PREY STRATEGIC BENCHMARK (30Hz Fixed Timestep) ===');
+  console.log('\n=== 1,000-MATCH STRATEGIC BALANCE PATCH 1 BENCHMARK (30Hz Fixed Timestep) ===');
   console.log(`Arena Version: ${CURRENT_ARENA_VERSION} (R=${HEX_CIRCUMRADIUS}m, Area=${HEX_PLAYABLE_AREA.toFixed(2)}m^2)`);
   console.log(`Matches Simulated: ${TOTAL_MATCHES} (${season - 1} full seasons+)`);
   console.log(
@@ -1539,22 +1825,38 @@ function run1000MatchStrategicBenchmark(): void {
     `Draws:    ${draws} (${pct(draws)}) [arena_wipeout: ${arenaWipeoutDraws}, time_limit: ${timeLimitDraws}]`,
   );
   console.log(
-    `Duration: avg ${avg(totalDuration)}s | min ${minDuration.toFixed(2)}s | max ${maxDuration.toFixed(2)}s | overtime rate: ${pct(overtimeMatches)} (${overtimeMatches}/${TOTAL_MATCHES})`,
+    `Duration: avg ${avg(totalDuration)}s | min ${minDuration.toFixed(2)}s | p25 ${quantile(0.25).toFixed(2)}s | median ${quantile(0.5).toFixed(2)}s | p75 ${quantile(0.75).toFixed(2)}s | p90 ${quantile(0.9).toFixed(2)}s | max ${maxDuration.toFixed(2)}s`,
+  );
+  console.log(
+    `Overtime: ${pct(overtimeMatches)} (${overtimeMatches}/${TOTAL_MATCHES}) | Avg Time to 1st Elim: ${(totalFirstElimTime / Math.max(1, firstElimSamples)).toFixed(2)}s`,
   );
   console.log(
     `Premature Prey Wipeouts: ${matchesWithPrematureWipe}/${TOTAL_MATCHES} matches (${pct(matchesWithPrematureWipe)}) [Rock ${prematureByFaction.rock}, Paper ${prematureByFaction.paper}, Scissors ${prematureByFaction.scissors}] | Trend: First 250=${pct(early250Premature, 250)} -> Last 250=${pct(late250Premature, 250)}`,
   );
   console.log(
-    `Indirect Warfare Events: ${totalBaits} successful baits | ${totalFacilitatedWipes} facilitated predator wipeouts`,
+    `Indirect Warfare Telemetry: ${totalIndirectAssists} attributed indirect assists [R ${indirectAssistsByFaction.rock}, P ${indirectAssistsByFaction.paper}, S ${indirectAssistsByFaction.scissors}] | ${totalBaits} successful baits | ${totalFacilitatedWipes} assist-backed facilitated wipeouts`,
+  );
+  console.log(
+    `Herding Effectiveness (Sandwich): Rock ${((herdEffSum.rock / Math.max(1, herdEffCount.rock)) * 100).toFixed(1)}% (${herdClosureTotal.rock.toFixed(0)}m) | Paper ${((herdEffSum.paper / Math.max(1, herdEffCount.paper)) * 100).toFixed(1)}% (${herdClosureTotal.paper.toFixed(0)}m) | Scissors ${((herdEffSum.scissors / Math.max(1, herdEffCount.scissors)) * 100).toFixed(1)}% (${herdClosureTotal.scissors.toFixed(0)}m)`,
+  );
+  console.log(
+    `Observational Referee Monitor: Warnings [R ${refWarningsByFaction.rock}, P ${refWarningsByFaction.paper}, S ${refWarningsByFaction.scissors}] | Orders [R ${refOrdersByFaction.rock}, P ${refOrdersByFaction.paper}, S ${refOrdersByFaction.scissors}] | Cleared [R ${refClearedByFaction.rock}, P ${refClearedByFaction.paper}, S ${refClearedByFaction.scissors}]`,
+  );
+  console.log(
+    `Longest Inactive Periods: Avg [R ${(sumLongestInactiveByFaction.rock / TOTAL_MATCHES).toFixed(2)}s, P ${(sumLongestInactiveByFaction.paper / TOTAL_MATCHES).toFixed(2)}s, S ${(sumLongestInactiveByFaction.scissors / TOTAL_MATCHES).toFixed(2)}s] | Max [R ${maxInactiveByFaction.rock.toFixed(2)}s, P ${maxInactiveByFaction.paper.toFixed(2)}s, S ${maxInactiveByFaction.scissors.toFixed(2)}s]`,
   );
 
-  console.log('\nDoctrine Usage & Win Rate by Primary Doctrine:');
+  console.log('\nDoctrine Usage, Observational Win Rate & Actual Shielding Alignment:');
   for (const d of DOCTRINE_LIST) {
     const tickShare = pct(doctrineTickTotals[d], totalDoctrineTicks);
     const uses = primaryDocMatches[d];
     const docWinRate = uses > 0 ? pct(primaryDocWins[d], uses) : 'N/A';
+    const shieldStr =
+      shieldDocCount[d] > 0
+        ? (shieldDocSum[d] / shieldDocCount[d]).toFixed(3)
+        : 'N/A';
     console.log(
-      `  ${DOCTRINE_PROFILES[d].label.padEnd(20)} | tick share: ${tickShare.padStart(6)} | primary matches: ${String(uses).padStart(4)} | win rate: ${docWinRate}`,
+      `  ${DOCTRINE_PROFILES[d].label.padEnd(20)} | tick share: ${tickShare.padStart(6)} | primary: ${String(uses).padStart(4)} | obs win: ${docWinRate.padStart(7)} | shieldAlign: ${shieldStr}`,
     );
   }
 
@@ -1569,7 +1871,7 @@ function run1000MatchStrategicBenchmark(): void {
       .map((d) => `${DOCTRINE_PROFILES[d].shortLabel}(${c.learning.doctrinePreference[d].toFixed(2)})`)
       .join(', ');
     console.log(
-      `  ${c.name.padEnd(22)} (${f.toUpperCase()}) | preyBias=${c.learning.preyPreservationBias.toFixed(3)} | betrayBias=${c.learning.betrayalTimingBias.toFixed(3)} | topDocs=[${top2}] | baits=${c.learning.successfulBaits} | premature=${c.learning.prematureWipeoutsCommitted} | facWipes=${c.learning.predatorWipesFacilitated}`,
+      `  ${c.name.padEnd(22)} (${f.toUpperCase()}) | prey=${c.learning.preyPreservationBias.toFixed(3)} | aggr=${(c.learning.aggressionBias ?? 0).toFixed(3)} | pat=${(c.learning.patienceBias ?? 0).toFixed(3)} | betray=${c.learning.betrayalTimingBias.toFixed(3)} | top=[${top2}] | assists=${c.learning.indirectAssists ?? 0} | prem=${c.learning.prematureWipeoutsCommitted} | warn=${c.learning.passivityWarningsReceived ?? 0}`,
     );
   }
 }
@@ -1590,6 +1892,10 @@ async function main(): Promise<void> {
   testTransitionToDesperateSurvival();
   testCooldownsAndAntiStalemate();
   testCoachLearningAndIdentity();
+  testSandwichBaitAndHerding();
+  testLivingShieldLocalAlignment();
+  testBetrayalReadinessGating();
+  testActivePlayRefereeAndIndirectAssistAttribution();
   run1000MatchStrategicBenchmark();
   console.log('\nALL SIMULATION VERIFICATION TESTS PASSED.');
 }

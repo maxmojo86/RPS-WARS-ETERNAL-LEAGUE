@@ -135,10 +135,14 @@ export interface CoachLearningProfile {
   formationPreference: Record<CoachTacticId, number>;
   preyPreservationBias: number; // bounded [-0.25, +0.25]
   betrayalTimingBias: number;   // bounded [-0.25, +0.25]
+  aggressionBias?: number;      // bounded [-0.22, +0.22]
+  patienceBias?: number;        // bounded [-0.22, +0.22]
   doctrineUsageCount: Record<StrategicDoctrineId, number>;
   doctrineWinCount: Record<StrategicDoctrineId, number>;
   prematureWipeoutsCommitted: number;
   predatorWipesFacilitated: number;
+  indirectAssists?: number;
+  passivityWarningsReceived?: number;
   successfulBaits: number;
   successfulEscapes: number;
   failedFormationChanges: number;
@@ -217,14 +221,83 @@ export interface StrategicEvent {
   detail: string;
 }
 
+export type RefereeEventType =
+  | 'PLAY_ON'
+  | 'PASSIVITY_WARNING'
+  | 'ENGAGEMENT_ORDER'
+  | 'WARNING_CLEARED';
+
+export interface RefereeEvent {
+  id: string;
+  time: number;
+  faction: FactionId;
+  type: RefereeEventType;
+  inactiveSeconds: number;
+  doctrine: StrategicDoctrineId;
+  detail: string;
+}
+
+export interface FactionActivePlayMetrics {
+  meaningfulPursuitTicks: number;
+  necessaryEvasionTicks: number;
+  successfulBaitTicks: number;
+  screeningTicks: number;
+  tacticalRepositioningTicks: number;
+  opponentMovementShiftTicks: number;
+  validRestraintTicks: number;
+  safeOpportunitiesIgnored: number;
+  longestInactivePeriodSeconds: number;
+  totalInactiveSeconds: number;
+  passivityWarnings: number;
+  engagementOrders: number;
+  warningsCleared: number;
+  currentStatus: RefereeEventType;
+}
+
+export type IndirectAssistChainType = 'bait_lure' | 'herding_pressure';
+
+export interface IndirectAssistRecord {
+  id: string;
+  time: number;
+  assistingFaction: FactionId;
+  initiatingAthleteId: string;
+  initiatingAthleteName: string;
+  pursuingPredatorId: string;
+  pursuingPredatorName: string;
+  preyAthleteId: string;
+  preyAthleteName: string;
+  chainType: IndirectAssistChainType;
+  doctrine: StrategicDoctrineId;
+  pursuitDurationSeconds: number;
+  headingChangeDeg: number;
+  interceptionDistReductionMeters: number;
+  eliminationEventId: string;
+  attributionBasis: 'observed_facilitation';
+}
+
 export interface MatchStrategicTelemetry {
   primaryDoctrine: Record<FactionId, StrategicDoctrineId>;
   finalDoctrine: Record<FactionId, StrategicDoctrineId>;
   doctrineTicks: Record<FactionId, Record<StrategicDoctrineId, number>>;
   doctrineLosses: Record<FactionId, Record<StrategicDoctrineId, number>>;
   firstEliminatedFaction: FactionId | null;
+  timeToFirstEliminationSeconds?: number | null;
   prematurePreyWipeouts: FactionId[];
+  prematureWipeoutDoctrine?: Partial<Record<FactionId, StrategicDoctrineId>>;
   predatorWipeFacilitated: FactionId[];
+  indirectAssists?: Record<FactionId, number>;
+  indirectAssistsByDoctrine?: Record<FactionId, Record<StrategicDoctrineId, number>>;
+  indirectAssistRecords?: IndirectAssistRecord[];
+  herdingEffectiveness?: Record<FactionId, number>;
+  herdingPressuredTicks?: Record<FactionId, number>;
+  herdingClosureMeters?: Record<FactionId, number>;
+  shieldingAlignment?: Record<FactionId, number>;
+  shieldingAlignmentByDoctrine?: Record<
+    FactionId,
+    Partial<Record<StrategicDoctrineId, number>>
+  >;
+  activePlay?: Record<FactionId, FactionActivePlayMetrics>;
+  refereeEvents?: RefereeEvent[];
   successfulBaits: Record<FactionId, number>;
   successfulEscapes: Record<FactionId, number>;
   failedFormationChanges: Record<FactionId, number>;
