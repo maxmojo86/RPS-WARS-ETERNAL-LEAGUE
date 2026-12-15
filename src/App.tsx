@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { Archive, MessageSquare, Trophy, Users } from 'lucide-react';
+import { Archive, Crosshair, MessageSquare, Trophy, Users } from 'lucide-react';
 import { BroadcastDrawer, DrawerTab } from './components/BroadcastDrawer';
 import { CommentaryDock } from './components/CommentaryDock';
 import { OfflineCatchupModal } from './components/OfflineCatchupModal';
 import { ScorebugHUD } from './components/ScorebugHUD';
+import { TacticalOverlay } from './components/TacticalOverlay';
 import { LeagueController, LeagueUIState } from './engine/LeagueController';
 import { FACTIONS } from './engine/simulation/leagueData';
 import { BroadcastEngine } from './engine/three/BroadcastEngine';
@@ -18,6 +19,7 @@ export default function App() {
   const [cameraMode, setCameraMode] = useState<CameraMode>('auto');
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [openDrawer, setOpenDrawer] = useState<DrawerTab | null>(null);
+  const [tacticalOverlayOpen, setTacticalOverlayOpen] = useState(false);
 
   // Mount Three.js BroadcastEngine + LeagueController once
   useEffect(() => {
@@ -64,6 +66,12 @@ export default function App() {
       }
       if (e.key === 'h' || e.key === 'H') {
         setDockCollapsed((prev) => !prev);
+      } else if (e.key === 't' || e.key === 'T') {
+        setTacticalOverlayOpen((prev) => {
+          const next = !prev;
+          engineRef.current?.setTacticalOverlayVisible(next);
+          return next;
+        });
       } else if (e.code === 'Space') {
         e.preventDefault();
         controllerRef.current?.togglePause();
@@ -96,6 +104,14 @@ export default function App() {
     setOpenDrawer((prev) => (prev === tab ? null : tab));
   };
 
+  const toggleTacticalOverlay = () => {
+    setTacticalOverlayOpen((prev) => {
+      const next = !prev;
+      engineRef.current?.setTacticalOverlayVisible(next);
+      return next;
+    });
+  };
+
   return (
     <main className="relative w-screen h-screen overflow-hidden bg-[#080c14]">
       {/* Dedicated Isolated WebGL Viewport Container */}
@@ -122,6 +138,20 @@ export default function App() {
               aria-label="Broadcast Panels"
               className="pointer-events-auto flex items-center gap-1.5 bg-[#0b111e]/92 border border-slate-700/80 rounded-lg p-1.5 shadow-lg"
             >
+              <button
+                type="button"
+                onClick={toggleTacticalOverlay}
+                title="Toggle Tactical Intelligence Overlay & 3D Arrows (T)"
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  tacticalOverlayOpen
+                    ? 'bg-emerald-400 text-slate-950'
+                    : 'text-slate-200 hover:bg-slate-800 hover:text-white'
+                }`}
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Tactics</span>
+              </button>
+              <div className="w-px h-5 bg-slate-700/80 mx-0.5" />
               {(
                 [
                   { id: 'league', label: 'League', icon: Trophy },
@@ -150,6 +180,16 @@ export default function App() {
               })}
             </nav>
           </div>
+
+          {/* Optional Tactical Intelligence Overlay (Hidden by Default) */}
+          <TacticalOverlay
+            open={tacticalOverlayOpen}
+            snapshot={uiState.snapshot}
+            onClose={() => {
+              setTacticalOverlayOpen(false);
+              engineRef.current?.setTacticalOverlayVisible(false);
+            }}
+          />
 
           {/* Post-Match Winner / Draw & MVP Lower-Banner (non-obstructive upper-center) */}
           {uiState.snapshot.phase === 'post_match' &&

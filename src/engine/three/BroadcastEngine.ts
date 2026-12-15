@@ -8,7 +8,13 @@ import {
   FactionId,
   LiveMatchSnapshot,
 } from '../../types/league';
-import { FACTIONS } from '../simulation/leagueData';
+import {
+  getOvertimeHexState,
+  HEX_EDGES,
+  HEX_INRADIUS,
+} from '../simulation/arenaGeometry';
+import { OVERTIME_START_SEC } from '../simulation/battleSim';
+import { FACTION_LIST, FACTIONS } from '../simulation/leagueData';
 import { AthleteModelFactory, AthleteRig } from './athleteModels';
 import { buildChampionshipStadium, StadiumResources } from './stadiumBuilder';
 import { createContactShadowTexture } from './stadiumTextures';
@@ -35,6 +41,13 @@ interface ShockwaveItem {
   life: number;
 }
 
+interface TacticalArrowMesh {
+  group: THREE.Group;
+  shaft: THREE.Mesh;
+  tip: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+}
+
 // Pre-allocated module-scope helpers (zero GC inside render loop)
 const _camTargetPos = new THREE.Vector3();
 const _camTargetLook = new THREE.Vector3();
@@ -52,15 +65,18 @@ export class BroadcastEngine {
   private athleteFactory: AthleteModelFactory;
   private athleteRigs = new Map<string, AthleteRig>();
 
-  // Pooled particles & shockwaves for elimination VFX
+  // Pooled particles, shockwaves, and optional 3D tactical arrows
   private particlesMesh: THREE.InstancedMesh;
   private particles: ParticleItem[] = [];
   private shockwaves: ShockwaveItem[] = [];
+  private tacticalArrows: TacticalArrowMesh[] = [];
+  private tacticalOverlayVisible = false;
 
-  // Camera director state
+  // Camera director state (strictly visual/read-only, never affects simulation)
   private cameraMode: CameraMode = 'auto';
   private autoCutTimer = 0;
   private autoShotIndex = 0;
+  private autoSideIndex = 2; // Cycles across all 6 hexagonal stadium sides (0..5)
   private orbitYawOffset = 0;
   private dragging = false;
   private lastPointerX = 0;
@@ -128,9 +144,9 @@ export class BroadcastEngine {
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    // 4. Broadcast Camera
-    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.2, 320);
-    this.camera.position.set(0, 26, 36);
+    // 4. Broadcast Camera (frames entire hexagonal stadium on first paint)
+    this.camera = new THREE.PerspectiveCamera(44, width / height, 0.2, 340);
+    this.camera.position.set(0, 31, 48);
     this.camera.lookAt(0, 1, 0);
 
     // 5. Balanced 3-Point Stadium Floodlight Rig (same intensities on GPU & software GL)
@@ -138,15 +154,15 @@ export class BroadcastEngine {
     this.scene.add(hemiLight);
 
     const keyLight = new THREE.DirectionalLight(0xfff1d6, 2.05);
-    keyLight.position.set(28, 44, 24);
+    keyLight.position.set(30, 48, 26);
     keyLight.castShadow = !this.isSoftwareGl;
     keyLight.shadow.mapSize.set(1024, 1024);
     keyLight.shadow.camera.near = 5;
-    keyLight.shadow.camera.far = 120;
-    keyLight.shadow.camera.left = -36;
-    keyLight.shadow.camera.right = 36;
-    keyLight.shadow.camera.top = 36;
-    keyLight.shadow.camera.bottom = -36;
+    keyLight.shadow.camera.far = 130;
+    keyLight.shadow.camera.left = -38;
+    keyLight.shadow.camera.right = 38;
+    keyLight.shadow.camera.top = 38;
+    keyLight.shadow.camera.bottom = -38;
     keyLight.shadow.bias = -0.0005;
     keyLight.shadow.normalBias = 0.02;
     this.scene.add(keyLight);
@@ -215,6 +231,27 @@ export class BroadcastEngine {
       this.shockwaves.push({ mesh, mat, active: false, life: 0 });
     }
 
+    // Pooled 3D Tactical Arrows (6 slots, hidden by default until user toggles Tactics overlay)
+    const arrowShaftGeo = new THREE.BoxGeometry(0.32, 0.05, 1.0);
+    const arrowTipGeo = new THREE.ConeGeometry(0.65, 1.4, 10);
+    arrowTipGeo.rotateX(Math.PI / 2); // Point cone tip along +Z
+    for (let i = 0; i < 6; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+      });
+      const group = new THREE.Group();
+      const shaft = new THREE.Mesh(arrowShaftGeo, mat);
+      const tip = new THREE.Mesh(arrowTipGeo, mat);
+      group.add(shaft, tip);
+      group.position.y = 0.14;
+      group.visible = false;
+      this.scene.add(group);
+      this.tacticalArrows.push({ group, shaft, tip, mat });
+    }
+
     // Pre-warm shaders on hardware GPU
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
@@ -269,6 +306,15 @@ export class BroadcastEngine {
 
   public setFantasyIds(ids: string[]): void {
     this.fantasyIds = new Set(ids);
+  }
+
+  public setTacticalOverlayVisible(visible: boolean): void {
+    this.tacticalOverlayVisible = visible;
+    if (!visible) {
+      for (const item of this.tacticalArrows) {
+        item.group.visible = false;
+      }
+    }
   }
 
   public updateSnapshot(snapshot: LiveMatchSnapshot): void {
@@ -419,12 +465,50 @@ export class BroadcastEngine {
         }
       }
 
-      // Overtime ring visibility & scale
+      // Hexagonal overtime collapse perimeter + outer warning zone
       if (snap.overtimeActive && snap.phase === 'live_match') {
-        this.stadium.overtimeRing.visible = true;
-        this.stadium.overtimeRing.scale.setScalar(snap.overtimeRadius);
+        const otState = getOvertimeHexState(snap.matchClock, OVERTIME_START_SEC);
+        this.stadium.updateOvertimeVisuals(
+          true,
+          snap.overtimeRadius,
+          otState.progress,
+        );
       } else {
-        this.stadium.overtimeRing.visible = false;
+        this.stadium.updateOvertimeVisuals(false, snap.overtimeRadius, 0);
+      }
+
+      // Optional 3D Tactical Arrows on the pitch (only visible when user enables overlay)
+      let arrowIdx = 0;
+      if (this.tacticalOverlayVisible && snap.phase === 'live_match') {
+        for (const f of FACTION_LIST) {
+          const strat = snap.strategicStates[f];
+          if (!strat) continue;
+          for (const aData of strat.arrows) {
+            if (arrowIdx >= this.tacticalArrows.length) break;
+            const dx = aData.toX - aData.fromX;
+            const dz = aData.toZ - aData.fromZ;
+            const len = Math.hypot(dx, dz);
+            if (len < 1.8) continue;
+
+            const item = this.tacticalArrows[arrowIdx];
+            arrowIdx += 1;
+            const tipLen = 1.4;
+            const shaftLen = Math.max(0.5, len - tipLen);
+
+            item.group.position.set(aData.fromX, 0.14, aData.fromZ);
+            item.group.rotation.set(0, Math.atan2(dx, dz), 0);
+            item.shaft.scale.set(1, 1, shaftLen);
+            item.shaft.position.set(0, 0, shaftLen * 0.5);
+            item.tip.position.set(0, 0, shaftLen + tipLen * 0.5);
+            item.mat.color.set(FACTIONS[aData.faction].primaryHex);
+            item.mat.opacity =
+              aData.kind === 'execute' ? 0.88 : aData.kind === 'retreat' ? 0.62 : 0.78;
+            item.group.visible = true;
+          }
+        }
+      }
+      for (let i = arrowIdx; i < this.tacticalArrows.length; i++) {
+        this.tacticalArrows[i].group.visible = false;
       }
     }
 
@@ -562,14 +646,16 @@ export class BroadcastEngine {
     } else if (phase === 'pre_match') {
       effectiveMode = 'broadcast_wide';
     } else {
-      // Intelligent live broadcast director cuts every 7.5 seconds
+      // Intelligent live broadcast director cuts every 7.5 seconds across all 6 stadium sides
       this.autoCutTimer += dt;
       if (this.autoCutTimer > 7.5) {
         this.autoCutTimer = 0;
         this.autoShotIndex = (this.autoShotIndex + 1) % 4;
+        this.autoSideIndex = (this.autoSideIndex + 1) % HEX_EDGES.length;
       }
       if (snap?.overtimeActive) {
-        effectiveMode = this.autoShotIndex % 2 === 0 ? 'action_follow' : 'overhead_tactical';
+        effectiveMode =
+          this.autoShotIndex % 2 === 0 ? 'broadcast_wide' : 'overhead_tactical';
       } else {
         const rotation: Array<Exclude<CameraMode, 'auto'>> = [
           'broadcast_wide',
@@ -594,7 +680,8 @@ export class BroadcastEngine {
         avgX += a.x;
         avgZ += a.z;
         aliveCount += 1;
-        const score = a.matchElims * 3 + (a.sprinting ? 1.5 : 0) + (a.attackAnim > 0 ? 4 : 0);
+        const score =
+          a.matchElims * 3 + (a.sprinting ? 1.5 : 0) + (a.attackAnim > 0 ? 4 : 0);
         if (score > bestScore) {
           bestScore = score;
           hotAthlete = a;
@@ -607,6 +694,7 @@ export class BroadcastEngine {
     }
 
     const yaw = this.orbitYawOffset;
+    const activeEdge = HEX_EDGES[this.autoSideIndex % HEX_EDGES.length];
 
     if (effectiveMode === 'analyst_booth') {
       const bc = this.stadium.boothWorldCenter;
@@ -619,31 +707,55 @@ export class BroadcastEngine {
       );
       _camTargetLook.set(bc.x + speakerOffsetX * 0.72, bc.y + 1.65, bc.z - 0.35);
     } else if (effectiveMode === 'broadcast_wide') {
+      // Frames the entire regular hexagonal pitch cleanly from elevated stadium bowl viewpoints
+      const sideBaseAngle =
+        this.cameraMode === 'auto' && phase === 'live_match'
+          ? Math.atan2(activeEdge.outwardNormal.x, activeEdge.outwardNormal.z)
+          : 0;
       const orbitAngle =
-        phase === 'pre_match' ? Math.sin(this.elapsed * 0.25) * 0.35 + yaw : yaw;
-      const radius = 38;
+        phase === 'pre_match'
+          ? Math.sin(this.elapsed * 0.22) * 0.42 + yaw
+          : sideBaseAngle + yaw;
+      const radius = 48.5;
       _camTargetPos.set(
-        avgX * 0.35 + Math.sin(orbitAngle) * radius,
-        24.5,
-        avgZ * 0.25 + Math.cos(orbitAngle) * radius,
+        avgX * 0.16 + Math.sin(orbitAngle) * radius,
+        31.5,
+        avgZ * 0.16 + Math.cos(orbitAngle) * radius,
       );
-      _camTargetLook.set(avgX * 0.45, 0.8, avgZ * 0.45);
+      _camTargetLook.set(avgX * 0.25, 0.8, avgZ * 0.25);
     } else if (effectiveMode === 'action_follow' && hotAthlete) {
       const angle = this.elapsed * 0.22 + yaw;
       _camTargetPos.set(
-        hotAthlete.x + Math.sin(angle) * 14.5,
-        9.2,
-        hotAthlete.z + Math.cos(angle) * 14.5,
+        hotAthlete.x + Math.sin(angle) * 15.0,
+        9.4,
+        hotAthlete.z + Math.cos(angle) * 15.0,
       );
       _camTargetLook.set(hotAthlete.x, 1.4, hotAthlete.z);
     } else if (effectiveMode === 'overhead_tactical') {
-      _camTargetPos.set(avgX * 0.2, 46, avgZ * 0.2 + 8.5);
-      _camTargetLook.set(avgX * 0.25, 0, avgZ * 0.25);
+      // Complete top-down framing of all 6 hexagonal sides and 3 equal territories
+      const panAngle = yaw;
+      const slightTilt = 4.5;
+      _camTargetPos.set(
+        avgX * 0.08 + Math.sin(panAngle) * slightTilt,
+        74,
+        avgZ * 0.08 + Math.cos(panAngle) * slightTilt,
+      );
+      _camTargetLook.set(avgX * 0.1, 0, avgZ * 0.1);
     } else {
-      // sideline_low dramatic broadcast angle
-      const sway = Math.sin(this.elapsed * 0.3) * 8 + yaw * 14;
-      _camTargetPos.set(avgX * 0.4 + sway, 5.2, 23.5);
-      _camTargetLook.set(avgX * 0.6, 1.5, avgZ * 0.5);
+      // sideline_low positioned along the active hexagonal stadium side looking across turf
+      const edgeIdx =
+        this.cameraMode === 'auto'
+          ? this.autoSideIndex % HEX_EDGES.length
+          : (((Math.round((yaw / (Math.PI / 3)) % 6) + 2) % 6) + 6) % 6;
+      const sideEdge = HEX_EDGES[edgeIdx];
+      const sidelineDist = HEX_INRADIUS + 2.6;
+      const swayAlongEdge = Math.sin(this.elapsed * 0.32) * 7.5;
+      _camTargetPos.set(
+        sideEdge.outwardNormal.x * sidelineDist + sideEdge.tangent.x * swayAlongEdge,
+        5.5,
+        sideEdge.outwardNormal.z * sidelineDist + sideEdge.tangent.z * swayAlongEdge,
+      );
+      _camTargetLook.set(avgX * 0.55, 1.4, avgZ * 0.55);
     }
 
     const dampLambda = effectiveMode === 'analyst_booth' ? 3.8 : 2.9;
@@ -708,6 +820,11 @@ export class BroadcastEngine {
       s.mesh.geometry.dispose();
       s.mat.dispose();
     });
+    if (this.tacticalArrows.length > 0) {
+      this.tacticalArrows[0].shaft.geometry.dispose();
+      this.tacticalArrows[0].tip.geometry.dispose();
+      this.tacticalArrows.forEach((a) => a.mat.dispose());
+    }
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

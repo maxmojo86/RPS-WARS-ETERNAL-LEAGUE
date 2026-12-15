@@ -1,5 +1,7 @@
 export type FactionId = 'rock' | 'paper' | 'scissors';
 
+export type ArenaVersion = 'classic_rectangular_v1' | 'hexagonal_v1';
+
 export type DrawReason = 'arena_wipeout' | 'time_limit' | null;
 
 export type CoachTacticId =
@@ -8,6 +10,34 @@ export type CoachTacticId =
   | 'wing_flank'
   | 'evasive_kite'
   | 'balanced_press';
+
+export type StrategicDoctrineId =
+  | 'sandwich'
+  | 'living_shield'
+  | 'bait'
+  | 'protected_prey'
+  | 'let_them_fight'
+  | 'betrayal'
+  | 'scattered_survival'
+  | 'total_execution';
+
+export type StrategicPhaseId =
+  | 'OPENING'
+  | 'INDIRECT_WARFARE'
+  | 'PROTECTOR_CRISIS'
+  | 'BETRAYAL_WINDOW'
+  | 'EXECUTION'
+  | 'DESPERATE_SURVIVAL';
+
+export type AthleteTacticalRole =
+  | 'hunter'
+  | 'bait_runner'
+  | 'escape_runner'
+  | 'flanker'
+  | 'interceptor'
+  | 'formation_anchor'
+  | 'pressure_runner'
+  | 'endgame_finisher';
 
 export type BroadcastPhase = 'pre_match' | 'live_match' | 'post_match';
 
@@ -78,6 +108,8 @@ export interface LiveAthleteState {
   stamina: number; // 0-100
   sprinting: boolean;
   aiState: AthleteAIState;
+  tacticalRole: AthleteTacticalRole;
+  strategicRestraint: number; // 0-1 live prey-preservation damping applied
   targetId: string | null;
   matchElims: number;
   clutchElims: number;
@@ -86,12 +118,43 @@ export interface LiveAthleteState {
   stridePhase: number;
 }
 
+export interface CoachPersonality {
+  strategicIntelligence: number; // 40-99
+  patience: number;              // 40-99
+  riskTolerance: number;         // 40-99
+  adaptability: number;          // 40-99
+  foresight: number;             // 40-99
+  discipline: number;            // 40-99
+  deception: number;             // 40-99
+  emotionalControl: number;      // 40-99
+  learningAbility: number;       // 40-99
+}
+
+export interface CoachLearningProfile {
+  doctrinePreference: Record<StrategicDoctrineId, number>;
+  formationPreference: Record<CoachTacticId, number>;
+  preyPreservationBias: number; // bounded [-0.25, +0.25]
+  betrayalTimingBias: number;   // bounded [-0.25, +0.25]
+  doctrineUsageCount: Record<StrategicDoctrineId, number>;
+  doctrineWinCount: Record<StrategicDoctrineId, number>;
+  prematureWipeoutsCommitted: number;
+  predatorWipesFacilitated: number;
+  successfulBaits: number;
+  successfulEscapes: number;
+  failedFormationChanges: number;
+  vsOpponentDoctrineBias: Record<string, number>;
+}
+
 export interface CoachState {
   faction: FactionId;
   name: string;
   title: string;
   currentTactic: CoachTacticId;
   tacticLabel: string;
+  currentDoctrine: StrategicDoctrineId;
+  doctrineLabel: string;
+  personality: CoachPersonality;
+  learning: CoachLearningProfile;
   rationale: string;
   adaptationCount: number;
   recentResults: Array<{
@@ -101,7 +164,72 @@ export interface CoachState {
     eliminations: number;
     survivors: number;
     duration: number;
+    doctrineUsed?: StrategicDoctrineId;
+    prematurePreyWipeout?: boolean;
   }>;
+}
+
+export interface TacticalArrowData {
+  faction: FactionId;
+  kind: 'pressure' | 'shield' | 'bait' | 'retreat' | 'execute' | 'flank';
+  fromX: number;
+  fromZ: number;
+  toX: number;
+  toZ: number;
+  label: string;
+}
+
+export interface FactionStrategicSnapshot {
+  faction: FactionId;
+  formation: CoachTacticId;
+  formationLabel: string;
+  doctrine: StrategicDoctrineId;
+  doctrineLabel: string;
+  phase: StrategicPhaseId;
+  predatorThreat: number;   // 0-1
+  preyPreservation: number; // 0-1
+  urgency: number;          // 0-1
+  objective: string;
+  lastInstruction: string;
+  lastDoctrineSwitchTime: number;
+  roleCounts: Partial<Record<AthleteTacticalRole, number>>;
+  arrows: TacticalArrowData[];
+}
+
+export type StrategicEventType =
+  | 'doctrine_change'
+  | 'prey_restraint'
+  | 'premature_prey_wipe'
+  | 'predator_eliminated'
+  | 'bait_success'
+  | 'betrayal_launch'
+  | 'desperate_survival';
+
+export interface StrategicEvent {
+  id: string;
+  time: number;
+  faction: FactionId;
+  type: StrategicEventType;
+  fromDoctrine?: StrategicDoctrineId;
+  toDoctrine?: StrategicDoctrineId;
+  phase?: StrategicPhaseId;
+  athleteName?: string;
+  detail: string;
+}
+
+export interface MatchStrategicTelemetry {
+  primaryDoctrine: Record<FactionId, StrategicDoctrineId>;
+  finalDoctrine: Record<FactionId, StrategicDoctrineId>;
+  doctrineTicks: Record<FactionId, Record<StrategicDoctrineId, number>>;
+  doctrineLosses: Record<FactionId, Record<StrategicDoctrineId, number>>;
+  firstEliminatedFaction: FactionId | null;
+  prematurePreyWipeouts: FactionId[];
+  predatorWipeFacilitated: FactionId[];
+  successfulBaits: Record<FactionId, number>;
+  successfulEscapes: Record<FactionId, number>;
+  failedFormationChanges: Record<FactionId, number>;
+  betrayalTimingScore: Record<FactionId, number>;
+  doctrineSwitches: Record<FactionId, number>;
 }
 
 export interface FactionStanding {
@@ -140,6 +268,7 @@ export interface EliminationEvent {
 export interface MatchArchiveRecord {
   id: string;
   seed: number;
+  arenaVersion: ArenaVersion;
   season: number;
   week: number;
   matchInWeek: number;
@@ -156,6 +285,8 @@ export interface MatchArchiveRecord {
   finalCounts: Record<FactionId, number>;
   eliminationsByFaction: Record<FactionId, number>;
   tacticsUsed: Record<FactionId, CoachTacticId>;
+  doctrinesUsed?: Record<FactionId, StrategicDoctrineId>;
+  strategicTelemetry?: MatchStrategicTelemetry;
   mvp: {
     athleteId: string;
     name: string;
@@ -227,6 +358,7 @@ export interface CommentatorMemory {
 
 export interface CommentaryLine {
   id: string;
+  matchId?: string;
   speaker: CommentatorId;
   speakerName: string;
   speakerRole: string;
@@ -292,19 +424,22 @@ export interface OfflineCatchupReport {
 export interface LiveMatchSnapshot {
   matchId: string;
   seed: number;
+  arenaVersion: ArenaVersion;
   season: number;
   week: number;
   matchInWeek: number;
   phase: BroadcastPhase;
   phaseCountdown: number; // seconds left in pre_match or post_match
   matchClock: number;     // seconds elapsed in live_match
-  overtimeRadius: number; // 0 if normal, shrinks when > 36s
+  overtimeRadius: number; // Active hexagonal overtime circumradius (contracts when > 36s)
   overtimeActive: boolean;
   crowdHype: number;      // 0-100
   counts: Record<FactionId, number>;
   eliminations: Record<FactionId, number>;
   athletes: LiveAthleteState[];
   recentEliminations: EliminationEvent[];
+  strategicStates: Record<FactionId, FactionStrategicSnapshot>;
+  recentStrategicEvents: StrategicEvent[];
   lastWinner: FactionId | null;
   lastMatchWasDraw: boolean;
   lastArchive: MatchArchiveRecord | null;

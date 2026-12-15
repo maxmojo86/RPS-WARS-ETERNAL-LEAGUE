@@ -5,8 +5,9 @@ import {
   FactionId,
   MatchArchiveRecord,
   SocialPost,
+  StrategicEvent,
 } from '../../types/league';
-import { TACTIC_PROFILES } from '../simulation/coachAI';
+import { DOCTRINE_PROFILES, TACTIC_PROFILES } from '../simulation/coachAI';
 import { FACTION_LIST, FACTIONS } from '../simulation/leagueData';
 import {
   COMMENTATORS,
@@ -92,9 +93,9 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
       lines.push(
         makeLine(
           'mara',
-          `Watch the opening chess match: ${ctx.coaches.rock.name} opens in ${TACTIC_PROFILES[ctx.coaches.rock.currentTactic].label}, while ${ctx.coaches.paper.name} spreads wide with ${TACTIC_PROFILES[ctx.coaches.paper.currentTactic].label}.`,
+          `Watch the opening chess match: ${ctx.coaches.rock.name} pairs ${TACTIC_PROFILES[ctx.coaches.rock.currentTactic].label} with ${DOCTRINE_PROFILES[ctx.coaches.rock.currentDoctrine].label}, while ${ctx.coaches.paper.name} opens ${TACTIC_PROFILES[ctx.coaches.paper.currentTactic].label} + ${DOCTRINE_PROFILES[ctx.coaches.paper.currentDoctrine].label}.`,
           'normal',
-          'Coach Formations',
+          'Coach Doctrines',
         ),
       );
     } else {
@@ -124,7 +125,7 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
       lines.push(
         makeLine(
           'mara',
-          `Through ${totalMatches} archived matches, ${FACTIONS[allTimeLeader].name} holds ${allTimeWins} all-time victories. Notice ${adaptedCoach.name} adjusting into ${adaptedCoach.tacticLabel} today.`,
+          `Through ${totalMatches} archived matches, ${FACTIONS[allTimeLeader].name} holds ${allTimeWins} all-time victories. Watch ${adaptedCoach.name} pairing ${adaptedCoach.tacticLabel} with ${adaptedCoach.doctrineLabel} today.`,
           'normal',
           `${totalMatches} Matches Archived`,
         ),
@@ -225,6 +226,108 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
     return pick(templates)();
   }
 
+  public generateStrategicCall(
+    event: StrategicEvent,
+    ctx: CommentaryContext,
+  ): CommentaryLine | null {
+    const fMeta = FACTIONS[event.faction];
+    const preyMeta = FACTIONS[fMeta.prey];
+    const predMeta = FACTIONS[fMeta.predator];
+    const coach = ctx.coaches[event.faction];
+    const fromLabel = event.fromDoctrine
+      ? DOCTRINE_PROFILES[event.fromDoctrine].label
+      : coach.doctrineLabel;
+    const toLabel = event.toDoctrine
+      ? DOCTRINE_PROFILES[event.toDoctrine].label
+      : coach.doctrineLabel;
+
+    switch (event.type) {
+      case 'prey_restraint': {
+        const lines = [
+          () =>
+            makeLine(
+              'vance',
+              `${fMeta.name} have stopped chasing ${preyMeta.name}! They need ${preyMeta.name} alive to deal with ${predMeta.name}.`,
+              'high',
+              'Prey Preservation',
+            ),
+          () =>
+            makeLine(
+              'brix',
+              `Mara, this is not mercy — this is strategy! ${fMeta.name} are holding fire on ${preyMeta.name} while ${predMeta.name} still loom large!`,
+              'high',
+              'Tactical Restraint',
+            ),
+          () =>
+            makeLine(
+              'mara',
+              `Brilliant discipline from ${coach.name}: ${fMeta.name} are keeping ${preyMeta.name} between themselves and ${predMeta.name} instead of taking a reckless kill.`,
+              'high',
+              'Living Shield',
+            ),
+        ];
+        return pick(lines)();
+      }
+
+      case 'premature_prey_wipe':
+        return makeLine(
+          'brix',
+          `COSTLY MISTAKE! ${fMeta.name} just eliminated the last ${preyMeta.name} while ${predMeta.name} are still on the pitch — nobody left can touch ${predMeta.name} now!`,
+          'urgent',
+          'Premature Wipeout',
+        );
+
+      case 'predator_eliminated':
+        return makeLine(
+          'vance',
+          `The final ${predMeta.name} is gone! ${fMeta.name} have switched from ${fromLabel} straight into Total Execution!`,
+          'urgent',
+          'Total Execution',
+        );
+
+      case 'bait_success':
+        return makeLine(
+          'mara',
+          `Textbook indirect warfare! ${event.athleteName ?? `${fMeta.name}'s runner`} baited ${predMeta.name} directly into ${preyMeta.name}'s path for the elimination!`,
+          'high',
+          'Bait Trap',
+        );
+
+      case 'betrayal_launch':
+        return makeLine(
+          'brix',
+          `Watch ${fMeta.name}! ${coach.name} just signaled Betrayal — they are closing the net on ${preyMeta.name} right before the last ${predMeta.name} goes down!`,
+          'high',
+          'Betrayal Window',
+        );
+
+      case 'desperate_survival':
+        return makeLine(
+          'vance',
+          `With ${preyMeta.name} wiped out, ${fMeta.name} have no shield left — they scatter into Scattered Survival to outrun ${predMeta.name}!`,
+          'high',
+          'Scattered Survival',
+        );
+
+      case 'doctrine_change': {
+        if (!event.toDoctrine || event.toDoctrine === event.fromDoctrine) {
+          return null;
+        }
+        const detailMap: Partial<Record<typeof event.toDoctrine, string>> = {
+          sandwich: `${coach.name} shifts ${fMeta.name} to Sandwich — herding ${preyMeta.name} right into ${predMeta.name}.`,
+          living_shield: `${coach.name} calls Living Shield! ${fMeta.name} are anchoring behind ${preyMeta.name} to block ${predMeta.name}.`,
+          bait: `${coach.name} dials up Bait — sending fast ${fMeta.name} runners to drag ${predMeta.name} into ${preyMeta.name}.`,
+          protected_prey: `${coach.name} switches to Protected Prey — ${fMeta.name} cannot afford to lose ${preyMeta.name} right now.`,
+          let_them_fight: `${coach.name} signals Let Them Fight — ${fMeta.name} pull back to recover stamina while ${preyMeta.name} and ${predMeta.name} clash.`,
+        };
+        const text =
+          detailMap[event.toDoctrine] ??
+          `${coach.name} adjusts ${fMeta.name} from ${fromLabel} to ${toLabel}.`;
+        return makeLine('mara', text, 'normal', `Doctrine: ${toLabel}`);
+      }
+    }
+  }
+
   public generateMidMatchColor(
     clock: number,
     counts: Record<FactionId, number>,
@@ -285,6 +388,9 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
     archive: MatchArchiveRecord,
     ctx: CommentaryContext,
   ): CommentaryLine {
+    const finaleChampion =
+      ctx.isSeasonFinale && ctx.seasonChampion ? ctx.seasonChampion : null;
+
     if (archive.isDraw || archive.winner === null) {
       const tiedNames =
         archive.tiedFactions.length > 0
@@ -294,11 +400,18 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
         archive.drawReason === 'arena_wipeout'
           ? 'a complete arena wipeout'
           : 'an overtime stalemate deadlock';
+      const finaleNote = finaleChampion
+        ? ` That closes Season ${finaleChampion.season} with ${FACTIONS[finaleChampion.champion].teamName} crowned Eternal Champions on ${finaleChampion.points} points!`
+        : '';
       return makeLine(
         'vance',
-        `FINAL WHISTLE — IT'S AN OFFICIAL DRAW! Season ${archive.season} Week ${archive.week} ends in ${cause} at ${archive.durationSeconds} seconds with ${tiedNames} splitting the points! ${archive.mvp.name} still claims MVP honors with ${archive.mvp.eliminations} eliminations!`,
+        `FINAL WHISTLE — IT'S AN OFFICIAL DRAW! Season ${ctx.season} Week ${ctx.week} ends in ${cause} at ${archive.durationSeconds} seconds with ${tiedNames} splitting the points! ${archive.mvp.name} still claims MVP honors with ${archive.mvp.eliminations} eliminations!${finaleNote}`,
         'urgent',
-        archive.drawReason === 'arena_wipeout' ? 'Arena Wipeout Draw' : 'Match Draw',
+        finaleChampion
+          ? `Season ${finaleChampion.season} Finale Draw`
+          : archive.drawReason === 'arena_wipeout'
+            ? 'Arena Wipeout Draw'
+            : 'Match Draw',
       );
     }
 
@@ -308,12 +421,17 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
       standing.winStreak >= 3
         ? ` That makes ${standing.winStreak} straight victories!`
         : '';
+    const finaleNote = finaleChampion
+      ? ` Season ${finaleChampion.season} is in the books — ${FACTIONS[finaleChampion.champion].teamName} clinch the championship with ${finaleChampion.points} points!`
+      : '';
 
     return makeLine(
       'vance',
-      `FINAL WHISTLE! ${winnerMeta.teamName} take Season ${archive.season} Week ${archive.week} in ${archive.durationSeconds} seconds! ${archive.mvp.name} earns MVP honors with ${archive.mvp.eliminations} eliminations!${streakNote}`,
+      `FINAL WHISTLE! ${winnerMeta.teamName} take Season ${ctx.season} Week ${ctx.week} in ${archive.durationSeconds} seconds! ${archive.mvp.name} earns MVP honors with ${archive.mvp.eliminations} eliminations!${streakNote}${finaleNote}`,
       'urgent',
-      `${winnerMeta.name} Wins`,
+      finaleChampion
+        ? `Season ${finaleChampion.season} Finale`
+        : `${winnerMeta.name} Wins`,
     );
   }
 
@@ -324,6 +442,8 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
     const mvpProfile = ctx.athletes.find((a) => a.id === archive.mvp.athleteId);
     const mvpCareerElims = mvpProfile?.career.eliminations ?? archive.mvp.eliminations;
     const mvpMvps = mvpProfile?.career.mvps ?? 1;
+    const finaleChampion =
+      ctx.isSeasonFinale && ctx.seasonChampion ? ctx.seasonChampion : null;
 
     if (archive.isDraw || archive.winner === null) {
       const tiedNames =
@@ -336,12 +456,20 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
           ? 'Nobody walked off the pitch standing — simultaneous eliminations cleared the arena!'
           : 'Neither side blinked before the overtime stalemate horn sounded!';
 
+      const turn4Text = finaleChampion
+        ? `What a way to conclude Season ${finaleChampion.season}! With ${totalDraws} all-time draws now in the books, ${FACTIONS[finaleChampion.champion].teamName} finish atop the Season ${finaleChampion.season} standings as Eternal Champions on ${finaleChampion.points} points.`
+        : `That marks draw number ${totalDraws} across ${ctx.memory.totalMatchesCalled} Eternal League fixtures. All three coaches are already recalibrating their formations for the next kickoff.`;
+
+      const turn5Text = finaleChampion
+        ? `Season ${finaleChampion.season} ends in unforgettable drama! Don't go anywhere — the colosseum crew is resetting the pitch for Season ${finaleChampion.season + 1}, Week 1!`
+        : `Catch your breath — the pitch crew is resetting the colosseum for our next scheduled battle!`;
+
       return [
         makeLine(
           'vance',
           `Welcome back to the ESN Analyst Desk after a historic draw! ${drawSummary} ${tiedNames} take one standing point each after ${archive.durationSeconds} seconds. Mara, how do you score a finish like that?`,
           'high',
-          'Draw Desk',
+          finaleChampion ? `Season ${finaleChampion.season} Finale Desk` : 'Draw Desk',
         ),
         makeLine(
           'mara',
@@ -357,15 +485,17 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
         ),
         makeLine(
           'mara',
-          `That marks draw number ${totalDraws} across ${ctx.memory.totalMatchesCalled} Eternal League fixtures. All three coaches are already recalibrating their formations for the next kickoff.`,
+          turn4Text,
           'normal',
-          `All-Time Draws: ${totalDraws}`,
+          finaleChampion
+            ? `S${finaleChampion.season} Champ: ${FACTIONS[finaleChampion.champion].shortCode}`
+            : `All-Time Draws: ${totalDraws}`,
         ),
         makeLine(
           'vance',
-          `Catch your breath — the pitch crew is resetting the colosseum for our next scheduled battle!`,
+          turn5Text,
           'normal',
-          'Up Next',
+          finaleChampion ? `Season ${finaleChampion.season + 1} Next` : 'Up Next',
         ),
       ];
     }
@@ -378,10 +508,22 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
     const runnerMeta = FACTIONS[runnerFaction];
     const thirdMeta = FACTIONS[thirdFaction];
     const winCoach = ctx.coaches[winner];
+    const winTacticLabel =
+      TACTIC_PROFILES[archive.tacticsUsed[winner]]?.label ?? winCoach.tacticLabel;
+    const winDocId =
+      archive.strategicTelemetry?.primaryDoctrine[winner] ??
+      archive.doctrinesUsed?.[winner] ??
+      winCoach.currentDoctrine;
+    const winDocLabel = DOCTRINE_PROFILES[winDocId]?.label ?? winCoach.doctrineLabel;
+    const winBaits = archive.strategicTelemetry?.successfulBaits[winner] ?? 0;
+    const baitNote =
+      winBaits > 0
+        ? ` Their bait runners even lured ${winBaits} predator${winBaits === 1 ? '' : 's'} into fatal traps.`
+        : '';
     const winStanding = ctx.standings[winner];
     const allTimeWins = ctx.memory.factionAllTimeWins[winner];
 
-    // Detect if this was an upset (winner had fewer points than another faction going in)
+    // Detect if this was an upset (winner had fewer points than another faction in the completed season)
     const maxOtherPts = Math.max(
       ...FACTION_LIST.filter((f) => f !== winner).map(
         (f) => ctx.standings[f].points,
@@ -389,16 +531,26 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
     );
     const wasUpset = winStanding.points <= maxOtherPts && ctx.memory.totalMatchesCalled >= 3;
 
+    const turn4Text = finaleChampion
+      ? `That wraps up Season ${finaleChampion.season}! ${FACTIONS[finaleChampion.champion].teamName} finish atop the Season ${finaleChampion.season} table as Eternal Champions with ${finaleChampion.points} points, while ${winnerMeta.name} close Season ${ctx.season} on ${winStanding.points} points and ${allTimeWins} all-time victories.`
+      : wasUpset
+        ? `Historically, this qualifies as a statement upset. That gives ${winnerMeta.name} ${allTimeWins} all-time wins and puts real pressure on ${runnerMeta.teamName} and ${thirdMeta.teamName} ahead of the next fixture.`
+        : `In the Eternal League record books, ${winnerMeta.name} now hold ${allTimeWins} all-time victories and sit on ${winStanding.points} points in Season ${ctx.season}. Expect ${ctx.coaches[thirdFaction].name} to make major tactical adjustments next match.`;
+
+    const turn5Text = finaleChampion
+      ? `Fantasy managers with ${archive.mvp.name} on their roster are celebrating a huge Season ${finaleChampion.season} finale! Don't go anywhere — the pitch crew is resetting for Season ${finaleChampion.season + 1}, Week 1!`
+      : `Fantasy managers with ${archive.mvp.name} on their roster are celebrating tonight. Don't go anywhere — the pitch crew is resetting for our next scheduled matchup!`;
+
     const lines: CommentaryLine[] = [
       makeLine(
         'vance',
         `Welcome back to the ESN Analyst Desk! ${winnerMeta.teamName} stand victorious after ${archive.durationSeconds} seconds with ${archive.finalCounts[winner]} survivors remaining. Mara, break down how they pulled it off.`,
         'high',
-        'Post-Match Desk',
+        finaleChampion ? `Season ${finaleChampion.season} Finale Desk` : 'Post-Match Desk',
       ),
       makeLine(
         'mara',
-        `Look at the numbers: ${winCoach.name} ran ${TACTIC_PROFILES[archive.tacticsUsed[winner]].label} and finished with ${archive.eliminationsByFaction[winner]} faction eliminations. ${archive.turningPoint}`,
+        `Look at the numbers: ${winCoach.name} ran ${winTacticLabel} paired with ${winDocLabel} and finished with ${archive.eliminationsByFaction[winner]} faction eliminations.${baitNote} ${archive.turningPoint}`,
         'normal',
         'Tactical Breakdown',
       ),
@@ -410,17 +562,17 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
       ),
       makeLine(
         'mara',
-        wasUpset
-          ? `Historically, this qualifies as a statement upset. That gives ${winnerMeta.name} ${allTimeWins} all-time wins and puts real pressure on ${runnerMeta.teamName} and ${thirdMeta.teamName} ahead of the next fixture.`
-          : `In the Eternal League record books, ${winnerMeta.name} now hold ${allTimeWins} all-time victories and sit on ${winStanding.points} points in Season ${archive.season}. Expect ${ctx.coaches[thirdFaction].name} to make major tactical adjustments next match.`,
+        turn4Text,
         'normal',
-        `All-Time Wins: ${allTimeWins}`,
+        finaleChampion
+          ? `S${finaleChampion.season} Champ: ${FACTIONS[finaleChampion.champion].shortCode}`
+          : `All-Time Wins: ${allTimeWins}`,
       ),
       makeLine(
         'vance',
-        `Fantasy managers with ${archive.mvp.name} on their roster are celebrating tonight. Don't go anywhere — the pitch crew is resetting for our next scheduled matchup!`,
+        turn5Text,
         'normal',
-        'Up Next',
+        finaleChampion ? `Season ${finaleChampion.season + 1} Next` : 'Up Next',
       ),
     ];
 
@@ -507,6 +659,9 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
       }
     } else if (trigger.type === 'victory') {
       const arc = trigger.archive;
+      const finaleChampion =
+        ctx.isSeasonFinale && ctx.seasonChampion ? ctx.seasonChampion : null;
+
       if (arc.isDraw || arc.winner === null) {
         const tiedTags = arc.tiedFactions.map((f) => FACTIONS[f].shortCode).join('/');
         const drawFlavor =
@@ -515,7 +670,7 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
             : 'OVERTIME DEADLOCK! SPLIT POINTS AT THE HORN!';
         createPost(
           'neutral',
-          `${drawFlavor} S${arc.season} W${arc.week} goes in the books as an official draw (${tiedTags}) after ${arc.durationSeconds}s!`,
+          `${drawFlavor} S${ctx.season} W${ctx.week} goes in the books as an official draw (${tiedTags}) after ${arc.durationSeconds}s!`,
           '#OfficialDraw',
           360,
         );
@@ -528,8 +683,10 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
         );
         createPost(
           'neutral',
-          `Fantasy wire: no win bonus on a draw, yet ${arc.mvp.name} still puts up ${arc.mvp.fantasyPoints} pts (${arc.mvp.eliminations} elims).`,
-          '#RPSFantasy',
+          finaleChampion
+            ? `Season ${finaleChampion.season} Finale wrapped: ${FACTIONS[finaleChampion.champion].teamName} take the title on ${finaleChampion.points} pts while ${arc.mvp.name} logs ${arc.mvp.fantasyPoints} fantasy pts!`
+            : `Fantasy wire: no win bonus on a draw, yet ${arc.mvp.name} still puts up ${arc.mvp.fantasyPoints} pts (${arc.mvp.eliminations} elims).`,
+          finaleChampion ? `#Season${finaleChampion.season}Champ` : '#RPSFantasy',
           170,
         );
       } else {
@@ -551,8 +708,10 @@ export class ProceduralCommentaryProvider implements ICommentaryProvider {
         );
         createPost(
           'neutral',
-          `Post-match desk heating up: ${arc.mvp.name} drops ${arc.mvp.fantasyPoints} fantasy pts in S${arc.season} W${arc.week}.`,
-          '#RPSFantasy',
+          finaleChampion
+            ? `Season ${finaleChampion.season} Finale: ${FACTIONS[finaleChampion.champion].teamName} finish #1 with ${finaleChampion.points} pts! ${arc.mvp.name} drops ${arc.mvp.fantasyPoints} fantasy pts.`
+            : `Post-match desk heating up: ${arc.mvp.name} drops ${arc.mvp.fantasyPoints} fantasy pts in S${ctx.season} W${ctx.week}.`,
+          finaleChampion ? `#Season${finaleChampion.season}Champ` : '#RPSFantasy',
           180,
         );
       }

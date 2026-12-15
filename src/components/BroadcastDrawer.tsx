@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { LeagueUIState } from '../engine/LeagueController';
-import { TACTIC_PROFILES } from '../engine/simulation/coachAI';
+import { DOCTRINE_PROFILES, TACTIC_PROFILES } from '../engine/simulation/coachAI';
 import { FACTION_LIST, FACTIONS } from '../engine/simulation/leagueData';
 import { AthleteProfile, FactionId } from '../types/league';
 
@@ -258,13 +258,21 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                             ({meta.shortCode})
                           </span>
                         </span>
-                        <span className="text-sky-300 font-medium">
-                          {coach.tacticLabel} · {coach.adaptationCount} adapts
+                        <span className="text-sky-300 font-medium text-right">
+                          {coach.tacticLabel} + {coach.doctrineLabel} · {coach.adaptationCount} adapts
                         </span>
                       </div>
                       <p className="text-xs text-slate-400 leading-relaxed">
                         {coach.rationale}
                       </p>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 pt-0.5 text-[10px] font-mono-num text-slate-400">
+                        <span>INT {coach.personality.strategicIntelligence}</span>
+                        <span>PAT {coach.personality.patience}</span>
+                        <span>DEC {coach.personality.deception}</span>
+                        <span>RSK {coach.personality.riskTolerance}</span>
+                        <span>· Baits {coach.learning.successfulBaits}</span>
+                        <span>· Fac. Wipes {coach.learning.predatorWipesFacilitated}</span>
+                      </div>
                     </div>
                   );
                 })}
@@ -865,6 +873,19 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
 
                         {expanded && (
                           <div className="px-3 pb-3 pt-1 border-t border-slate-800 space-y-2 text-xs">
+                            <div className="flex items-center justify-between text-[11px] text-slate-400">
+                              <span>
+                                Arena:{' '}
+                                <span className="text-slate-200 font-medium">
+                                  {m.arenaVersion === 'classic_rectangular_v1'
+                                    ? 'Classic Rectangular (v1)'
+                                    : 'Hexagonal Arena (v1)'}
+                                </span>
+                              </span>
+                              <span className="font-mono-num">
+                                {m.overtimeTriggered ? 'Overtime' : 'Regulation'}
+                              </span>
+                            </div>
                             <p className="text-slate-300 leading-relaxed">
                               {m.turningPoint}
                             </p>
@@ -878,6 +899,11 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                                     {FACTIONS[f].shortCode} ·{' '}
                                     {TACTIC_PROFILES[m.tacticsUsed[f]].label.split(' ')[0]}
                                   </div>
+                                  {m.doctrinesUsed?.[f] && (
+                                    <div className="text-[10px] text-sky-300 truncate">
+                                      {DOCTRINE_PROFILES[m.doctrinesUsed[f]].shortLabel}
+                                    </div>
+                                  )}
                                   <div className="text-slate-300">
                                     {m.eliminationsByFaction[f]}K · {m.finalCounts[f]} left
                                   </div>

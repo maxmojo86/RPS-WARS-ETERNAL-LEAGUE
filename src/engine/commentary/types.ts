@@ -9,6 +9,7 @@ import {
   FactionStanding,
   MatchArchiveRecord,
   SocialPost,
+  StrategicEvent,
 } from '../../types/league';
 
 export interface CommentatorMeta {
@@ -60,6 +61,8 @@ export interface CommentaryContext {
   athletes: AthleteProfile[];
   memory: CommentatorMemory;
   recentArchives: MatchArchiveRecord[];
+  isSeasonFinale?: boolean;
+  seasonChampion?: { season: number; champion: FactionId; points: number } | null;
 }
 
 /**
@@ -79,6 +82,11 @@ export interface ICommentaryProvider {
     event: EliminationEvent,
     ctx: CommentaryContext,
   ): CommentaryLine;
+
+  generateStrategicCall(
+    event: StrategicEvent,
+    ctx: CommentaryContext,
+  ): CommentaryLine | null;
 
   generateMidMatchColor(
     clock: number,

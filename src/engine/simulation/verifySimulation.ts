@@ -1,16 +1,53 @@
-import { AthleteProfile, FactionId, MatchArchiveRecord } from '../../types/league';
+import {
+  AthleteProfile,
+  CoachState,
+  CoachTacticId,
+  FactionId,
+  MatchArchiveRecord,
+  StrategicDoctrineId,
+} from '../../types/league';
 import { LeagueController } from '../LeagueController';
 import { leagueDB } from '../persistence/db';
 import {
+  closestPointInHexagon,
+  computeHexBoundaryAvoidance,
+  CURRENT_ARENA_VERSION,
+  distanceToHexBoundary,
+  FACTION_SECTORS,
+  getFactionSectorAt,
+  getOvertimeHexState,
+  HEX_BOUNDARY_MARGIN,
+  HEX_CIRCUMRADIUS,
+  HEX_EDGES,
+  HEX_INRADIUS,
+  HEX_PLAYABLE_AREA,
+  HEX_VERTICES,
+  isPointInsideHexagon,
+  OVERTIME_MIN_CIRCUMRADIUS,
+} from './arenaGeometry';
+import {
   BattleSimulation,
   ELIM_RADIUS,
+  MAX_SIM_TICKS,
+  OVERTIME_START_SEC,
   runHeadlessMatch,
+  SIM_FIXED_DT,
 } from './battleSim';
-import { adaptCoachAfterMatch } from './coachAI';
+import {
+  adaptCoachAfterMatch,
+  createDefaultCoachLearning,
+  createZeroDoctrineRecord,
+  DEFAULT_COACH_PERSONALITIES,
+  DOCTRINE_LIST,
+  DOCTRINE_PROFILES,
+} from './coachAI';
 import { calculateAthleteMatchFantasyPoints } from './fantasyScoring';
 import {
   createInitialAthletes,
   createInitialCoaches,
+  createInitialCommentatorMemory,
+  createInitialFantasyState,
+  createInitialLeagueState,
   createInitialStandings,
   createStableMatchId,
   FACTION_LIST,
@@ -542,8 +579,811 @@ async function testFinalisationGuardsAndConcurrentFastForward(): Promise<void> {
   );
 }
 
-function run300MatchBenchmark(): void {
-  const TOTAL_MATCHES = 300;
+function testHexagonalBoundariesAndCorners(): void {
+  // Verify playable area matches classic 56m x 38m (2128 m^2) within 0.1%
+  const areaDiffPct = (Math.abs(HEX_PLAYABLE_AREA - 2128) / 2128) * 100;
+  assert.ok(
+    areaDiffPct < 0.1,
+    `Hexagonal area (${HEX_PLAYABLE_AREA.toFixed(2)}) must match classic 2128 m^2 within 0.1%`,
+  );
+  assert.equal(HEX_VERTICES.length, 6);
+  assert.equal(HEX_EDGES.length, 6);
+
+  // Verify all 6 edges: inside/outside detection, signed distance, clamping, and inward avoidance
+  for (const edge of HEX_EDGES) {
+    const insideX = edge.midpoint.x + edge.inwardNormal.x * 1.5;
+    const insideZ = edge.midpoint.z + edge.inwardNormal.z * 1.5;
+    assert.equal(isPointInsideHexagon(insideX, insideZ), true);
+    assert.ok(
+      Math.abs(distanceToHexBoundary(insideX, insideZ) - 1.5) < 1e-6,
+      `Signed distance inside edge ${edge.index} must equal 1.5m`,
+    );
+
+    const outsideX = edge.midpoint.x + edge.outwardNormal.x * 3.0;
+    const outsideZ = edge.midpoint.z + edge.outwardNormal.z * 3.0;
+    assert.equal(isPointInsideHexagon(outsideX, outsideZ), false);
+    assert.ok(
+      Math.abs(distanceToHexBoundary(outsideX, outsideZ) + 3.0) < 1e-6,
+      `Signed distance outside edge ${edge.index} must equal -3.0m`,
+    );
+
+    const clamped = closestPointInHexagon(
+      outsideX,
+      outsideZ,
+      HEX_CIRCUMRADIUS,
+      HEX_BOUNDARY_MARGIN,
+    );
+    assert.equal(clamped.clamped, true);
+    assert.equal(
+      isPointInsideHexagon(clamped.x, clamped.z, HEX_CIRCUMRADIUS, HEX_BOUNDARY_MARGIN - 1e-6),
+      true,
+      `Clamped point on edge ${edge.index} must lie inside playable hexagon`,
+    );
+
+    const avoid = computeHexBoundaryAvoidance(insideX, insideZ);
+    const inwardDot = avoid.x * edge.inwardNormal.x + avoid.z * edge.inwardNormal.z;
+    assert.ok(
+      inwardDot > 0.5,
+      `Avoidance force near edge ${edge.index} must push strongly inward`,
+    );
+  }
+
+  // Verify all 6 corners: exact vertex clamping and bisector inward push (zero corner trapping)
+  for (let k = 0; k < 6; k++) {
+    const v = HEX_VERTICES[k];
+    const len = Math.hypot(v.x, v.z);
+    const ux = v.x / len;
+    const uz = v.z / len;
+
+    const beyondX = ux * (HEX_CIRCUMRADIUS + 4.0);
+    const beyondZ = uz * (HEX_CIRCUMRADIUS + 4.0);
+    assert.equal(isPointInsideHexagon(beyondX, beyondZ), false);
+    assert.ok(distanceToHexBoundary(beyondX, beyondZ) < -3.9);
+
+    const clamped = closestPointInHexagon(
+      beyondX,
+      beyondZ,
+      HEX_CIRCUMRADIUS,
+      HEX_BOUNDARY_MARGIN,
+    );
+    assert.equal(clamped.clamped, true);
+    assert.equal(
+      isPointInsideHexagon(clamped.x, clamped.z, HEX_CIRCUMRADIUS, HEX_BOUNDARY_MARGIN - 1e-6),
+      true,
+      `Corner ${k} clamped point must lie strictly inside hexagon`,
+    );
+
+    // Near-corner interior point must receive inward bisector avoidance pointing toward origin
+    const nearCornerX = ux * (HEX_CIRCUMRADIUS - 1.4);
+    const nearCornerZ = uz * (HEX_CIRCUMRADIUS - 1.4);
+    const avoid = computeHexBoundaryAvoidance(nearCornerX, nearCornerZ);
+    const towardOriginDot = avoid.x * -ux + avoid.z * -uz;
+    assert.ok(
+      towardOriginDot > 1.0,
+      `Corner ${k} avoidance must push cleanly inward along corner bisector`,
+    );
+  }
+
+  // Live simulation boundary containment test across all 6 edges & all 6 corners
+  const profiles = createInitialAthletes();
+  const coaches = createInitialCoaches();
+  const sim = new BattleSimulation('HEX-BOUNDS', 1, 1, 1, profiles, coaches, 2026);
+  // Push 12 athletes directly into all 6 edges and all 6 corners with strong outward velocity
+  for (let i = 0; i < 6; i++) {
+    const edge = HEX_EDGES[i];
+    const aEdge = sim.athletes[i];
+    aEdge.x = edge.midpoint.x + edge.outwardNormal.x * 2.5;
+    aEdge.z = edge.midpoint.z + edge.outwardNormal.z * 2.5;
+    aEdge.vx = edge.outwardNormal.x * 12;
+    aEdge.vz = edge.outwardNormal.z * 12;
+
+    const v = HEX_VERTICES[i];
+    const vLen = Math.hypot(v.x, v.z);
+    const aCorner = sim.athletes[i + 6];
+    aCorner.x = (v.x / vLen) * (HEX_CIRCUMRADIUS + 2.5);
+    aCorner.z = (v.z / vLen) * (HEX_CIRCUMRADIUS + 2.5);
+    aCorner.vx = (v.x / vLen) * 12;
+    aCorner.vz = (v.z / vLen) * 12;
+  }
+
+  for (let t = 0; t < 30; t++) {
+    sim.stepFixed();
+    for (const a of sim.athletes) {
+      if (!a.alive) continue;
+      assert.equal(
+        isPointInsideHexagon(a.x, a.z, HEX_CIRCUMRADIUS, HEX_BOUNDARY_MARGIN - 1e-4),
+        true,
+        `Athlete ${a.id} escaped hexagonal boundary at tick ${t}: (${a.x.toFixed(2)}, ${a.z.toFixed(2)})`,
+      );
+    }
+  }
+
+  console.log(
+    `[PASS] Test 7: All 6 hexagonal boundaries & 6 corners verified (area=${HEX_PLAYABLE_AREA.toFixed(2)}m^2, inradius=${HEX_INRADIUS.toFixed(2)}m, zero boundary escapes or corner trapping).`,
+  );
+}
+
+function testAllCoachFormationsAndSymmetry(): void {
+  const allTactics: CoachTacticId[] = [
+    'blitz_rush',
+    'phalanx_shield',
+    'wing_flank',
+    'evasive_kite',
+    'balanced_press',
+  ];
+  const profiles = createInitialAthletes();
+
+  for (const tacticId of allTactics) {
+    const coaches = createInitialCoaches();
+    for (const f of FACTION_LIST) {
+      coaches[f].currentTactic = tacticId;
+    }
+
+    const sim = new BattleSimulation(
+      `FORM-${tacticId}`,
+      1,
+      1,
+      1,
+      profiles,
+      coaches,
+      777001,
+    );
+
+    assert.equal(sim.athletes.length, 33);
+
+    // 1. All 33 athletes must spawn inside legal hexagonal pitch & in their home sector
+    for (const a of sim.athletes) {
+      assert.ok(
+        distanceToHexBoundary(a.x, a.z) >= 2.0,
+        `${tacticId}: ${a.id} spawned too close to hex perimeter (${distanceToHexBoundary(a.x, a.z).toFixed(2)}m)`,
+      );
+      assert.equal(
+        getFactionSectorAt(a.x, a.z),
+        a.faction,
+        `${tacticId}: ${a.id} must spawn inside its home ${FACTION_SECTORS[a.faction].label} sector`,
+      );
+    }
+
+    // 2. Non-overlapping check across all 33 athletes
+    let minPairDist = Infinity;
+    for (let i = 0; i < sim.athletes.length; i++) {
+      for (let j = i + 1; j < sim.athletes.length; j++) {
+        const d = Math.hypot(
+          sim.athletes[i].x - sim.athletes[j].x,
+          sim.athletes[i].z - sim.athletes[j].z,
+        );
+        if (d < minPairDist) minPairDist = d;
+      }
+    }
+    assert.ok(
+      minPairDist >= 0.95,
+      `${tacticId}: overlapping spawn detected (min spacing ${minPairDist.toFixed(3)}m)`,
+    );
+
+    // 3. Exact 120-degree rotational symmetry across Rock (N), Paper (SE), Scissors (SW)
+    const meanDistToCenter: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+    const minBoundaryClearance: Record<FactionId, number> = {
+      rock: Infinity,
+      paper: Infinity,
+      scissors: Infinity,
+    };
+    const centroids: Record<FactionId, { x: number; z: number }> = {
+      rock: { x: 0, z: 0 },
+      paper: { x: 0, z: 0 },
+      scissors: { x: 0, z: 0 },
+    };
+
+    for (const f of FACTION_LIST) {
+      const members = sim.athletes.filter((a) => a.faction === f);
+      assert.equal(members.length, 11);
+      for (const m of members) {
+        meanDistToCenter[f] += Math.hypot(m.x, m.z) / 11;
+        centroids[f].x += m.x / 11;
+        centroids[f].z += m.z / 11;
+        const bc = distanceToHexBoundary(m.x, m.z);
+        if (bc < minBoundaryClearance[f]) minBoundaryClearance[f] = bc;
+      }
+    }
+
+    assert.ok(
+      Math.abs(meanDistToCenter.rock - meanDistToCenter.paper) < 1e-9 &&
+        Math.abs(meanDistToCenter.paper - meanDistToCenter.scissors) < 1e-9,
+      `${tacticId}: mean distance to center must be identical across all 3 factions`,
+    );
+    assert.ok(
+      Math.abs(minBoundaryClearance.rock - minBoundaryClearance.paper) < 1e-9 &&
+        Math.abs(minBoundaryClearance.paper - minBoundaryClearance.scissors) < 1e-9,
+      `${tacticId}: boundary clearance must be identical across all 3 factions`,
+    );
+
+    const dRP = Math.hypot(
+      centroids.rock.x - centroids.paper.x,
+      centroids.rock.z - centroids.paper.z,
+    );
+    const dPS = Math.hypot(
+      centroids.paper.x - centroids.scissors.x,
+      centroids.paper.z - centroids.scissors.z,
+    );
+    const dSR = Math.hypot(
+      centroids.scissors.x - centroids.rock.x,
+      centroids.scissors.z - centroids.rock.z,
+    );
+    assert.ok(
+      Math.abs(dRP - dPS) < 1e-9 && Math.abs(dPS - dSR) < 1e-9,
+      `${tacticId}: inter-faction centroid distances must form an exact equilateral triangle (${dRP.toFixed(4)}, ${dPS.toFixed(4)}, ${dSR.toFixed(4)})`,
+    );
+  }
+
+  console.log(
+    `[PASS] Test 8: All 5 coach spawn formations (${allTactics.join(', ')}) verified non-overlapping, legal, and exact 120-degree symmetric across Rock (N), Paper (SE), and Scissors (SW).`,
+  );
+}
+
+function testHexagonalOvertimeContraction(): void {
+  const beforeOt = getOvertimeHexState(OVERTIME_START_SEC - 0.1, OVERTIME_START_SEC);
+  assert.equal(beforeOt.active, false);
+  assert.equal(beforeOt.circumradius, HEX_CIRCUMRADIUS);
+  assert.equal(beforeOt.progress, 0);
+
+  const atOt = getOvertimeHexState(OVERTIME_START_SEC, OVERTIME_START_SEC);
+  assert.equal(atOt.active, true);
+  assert.equal(atOt.circumradius, HEX_CIRCUMRADIUS);
+
+  const midOt = getOvertimeHexState(OVERTIME_START_SEC + 12, OVERTIME_START_SEC);
+  assert.equal(midOt.active, true);
+  assert.ok(midOt.circumradius < HEX_CIRCUMRADIUS && midOt.circumradius > OVERTIME_MIN_CIRCUMRADIUS);
+  assert.ok(midOt.progress > 0 && midOt.progress < 1);
+
+  const lateOt = getOvertimeHexState(OVERTIME_START_SEC + 60, OVERTIME_START_SEC);
+  assert.equal(lateOt.circumradius, OVERTIME_MIN_CIRCUMRADIUS);
+  assert.equal(lateOt.progress, 1);
+
+  // Verify live simulation enforces shrinking hexagonal overtime boundary & preserves MAX_SIM_TICKS
+  const profiles = createInitialAthletes();
+  const coaches = createInitialCoaches();
+  const oneRock = profiles.find((p) => p.faction === 'rock')!;
+  const onePaper = profiles.find((p) => p.faction === 'paper')!;
+  const sim = new BattleSimulation(
+    'HEX-OT-TEST',
+    1,
+    1,
+    1,
+    [oneRock, onePaper],
+    coaches,
+    515151,
+  );
+  // Jump directly into overtime phase and place both athletes outside shrinking hex
+  sim.tickCount = Math.round((OVERTIME_START_SEC + 14) / SIM_FIXED_DT);
+  sim.clock = sim.tickCount * SIM_FIXED_DT;
+  const expectedOt = getOvertimeHexState(sim.clock + SIM_FIXED_DT, OVERTIME_START_SEC);
+  sim.athletes[0].x = 0;
+  sim.athletes[0].z = -HEX_CIRCUMRADIUS + 1;
+  sim.athletes[1].x = HEX_INRADIUS - 1;
+  sim.athletes[1].z = 10;
+
+  sim.stepFixed();
+  assert.equal(sim.overtimeActive, true);
+  assert.ok(Math.abs(sim.overtimeRadius - expectedOt.circumradius) < 1e-6);
+  for (const a of sim.athletes) {
+    if (!a.alive) continue;
+    assert.equal(
+      isPointInsideHexagon(a.x, a.z, sim.overtimeRadius, 0),
+      true,
+      `Overtime hexagon must contain athlete ${a.id} within circumradius ${sim.overtimeRadius.toFixed(2)}`,
+    );
+  }
+  assert.equal(MAX_SIM_TICKS, 3600);
+
+  console.log(
+    `[PASS] Test 9: Hexagonal overtime contraction verified from ${HEX_CIRCUMRADIUS}m down to ${OVERTIME_MIN_CIRCUMRADIUS}m with strict 6-sided containment and 120s stalemate cap preserved.`,
+  );
+}
+
+async function testLegacySaveCompatibility(): Promise<void> {
+  await leagueDB.resetAll();
+  const athletes = createInitialAthletes();
+  const leagueState = createInitialLeagueState();
+  const memory = createInitialCommentatorMemory();
+  const fantasy = createInitialFantasyState(athletes);
+
+  // Simulate a pre-existing saved archive record created before arenaVersion existed
+  const legacyRecordWithoutVersion = {
+    id: 'S1-W1-M1',
+    seed: 123456,
+    season: 1,
+    week: 1,
+    matchInWeek: 1,
+    timestamp: Date.now() - 10_000,
+    simulatedOffline: false,
+    isDraw: false,
+    drawReason: null,
+    tiedFactions: [],
+    winner: 'paper' as FactionId,
+    runnerUp: 'rock' as FactionId,
+    thirdPlace: 'scissors' as FactionId,
+    durationSeconds: 26.4,
+    overtimeTriggered: false,
+    finalCounts: { rock: 0, paper: 4, scissors: 0 },
+    eliminationsByFaction: { rock: 11, paper: 11, scissors: 7 },
+    tacticsUsed: {
+      rock: 'phalanx_shield',
+      paper: 'wing_flank',
+      scissors: 'blitz_rush',
+    },
+    mvp: {
+      athleteId: 'paper_1',
+      name: 'Aria Vellum',
+      faction: 'paper',
+      eliminations: 4,
+      survived: true,
+      fantasyPoints: 42,
+    },
+    turningPoint: 'Legacy rectangular match turning point.',
+    headline: 'Legacy Rectangular Match',
+    postMatchSummary: ['Legacy summary.'],
+    topPerformers: [],
+  } as unknown as MatchArchiveRecord;
+
+  await leagueDB.saveBundle(leagueState, athletes, memory, fantasy, [
+    legacyRecordWithoutVersion,
+  ]);
+
+  const reloaded = await leagueDB.loadAll();
+  assert.ok(reloaded !== null, 'Saved legacy bundle must load cleanly');
+  assert.equal(reloaded!.matches.length, 1);
+  assert.equal(
+    reloaded!.matches[0].arenaVersion,
+    'classic_rectangular_v1',
+    'Legacy archive without arenaVersion must normalize to classic_rectangular_v1',
+  );
+  assert.equal(
+    reloaded!.matches[0].winner,
+    'paper',
+    'Legacy historical winner must be preserved unmodified',
+  );
+  assert.equal(
+    reloaded!.matches[0].durationSeconds,
+    26.4,
+    'Legacy duration must be preserved unmodified',
+  );
+
+  // Verify new hexagonal matches record arenaVersion: hexagonal_v1
+  const newMatch = runHeadlessMatch(
+    'S1-W1-M2',
+    1,
+    1,
+    2,
+    athletes,
+    leagueState.coaches,
+    987654,
+  );
+  assert.equal(newMatch.archive.arenaVersion, CURRENT_ARENA_VERSION);
+  assert.equal(newMatch.archive.arenaVersion, 'hexagonal_v1');
+
+  await leagueDB.resetAll();
+  console.log(
+    '[PASS] Test 10: Legacy saved universe compatibility verified (missing arenaVersion -> classic_rectangular_v1 untouched; new archives -> hexagonal_v1).',
+  );
+}
+
+function testStrategicRotationalSymmetry(): void {
+  const baseProfiles = createInitialAthletes();
+  const rockTemplates = baseProfiles
+    .filter((p) => p.faction === 'rock')
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  // Build 3 identical rosters with identical attributes & numbers 1..11 across Rock, Paper, Scissors
+  const symmetricProfiles: AthleteProfile[] = [];
+  for (const f of FACTION_LIST) {
+    rockTemplates.forEach((tpl, idx) => {
+      symmetricProfiles.push({
+        ...tpl,
+        id: `${f}_sym_${String(idx + 1).padStart(2, '0')}`,
+        faction: f,
+        number: idx + 1,
+        name: `${f.toUpperCase()} Unit ${idx + 1}`,
+        attributes: { ...tpl.attributes },
+        career: { ...tpl.career },
+      });
+    });
+  }
+
+  // Build 3 identical coaches (identical personality, learning, formation, doctrine)
+  const baseCoaches = createInitialCoaches();
+  const symPersonality = { ...DEFAULT_COACH_PERSONALITIES.rock };
+  const symCoaches: Record<FactionId, CoachState> = {
+    rock: {
+      ...baseCoaches.rock,
+      currentTactic: 'balanced_press',
+      currentDoctrine: 'sandwich',
+      personality: { ...symPersonality },
+      learning: createDefaultCoachLearning('rock', symPersonality),
+    },
+    paper: {
+      ...baseCoaches.paper,
+      currentTactic: 'balanced_press',
+      currentDoctrine: 'sandwich',
+      personality: { ...symPersonality },
+      learning: createDefaultCoachLearning('paper', symPersonality),
+    },
+    scissors: {
+      ...baseCoaches.scissors,
+      currentTactic: 'balanced_press',
+      currentDoctrine: 'sandwich',
+      personality: { ...symPersonality },
+      learning: createDefaultCoachLearning('scissors', symPersonality),
+    },
+  };
+
+  const sim = new BattleSimulation(
+    'STRAT-SYMMETRY',
+    1,
+    1,
+    1,
+    symmetricProfiles,
+    symCoaches,
+    314159,
+  );
+
+  // Verify exact strategic symmetry at kickoff (tick 0) AND after 60 ticks (2.0s)
+  for (const stepTarget of [0, 60]) {
+    while (sim.tickCount < stepTarget) {
+      sim.stepFixed();
+    }
+    const snaps = sim.getStrategicSnapshots();
+    assert.equal(snaps.rock.doctrine, snaps.paper.doctrine);
+    assert.equal(snaps.paper.doctrine, snaps.scissors.doctrine);
+    assert.equal(snaps.rock.phase, snaps.paper.phase);
+    assert.equal(snaps.paper.phase, snaps.scissors.phase);
+    assert.equal(snaps.rock.preyPreservation, snaps.paper.preyPreservation);
+    assert.equal(snaps.paper.preyPreservation, snaps.scissors.preyPreservation);
+    assert.equal(snaps.rock.predatorThreat, snaps.paper.predatorThreat);
+    assert.equal(snaps.paper.predatorThreat, snaps.scissors.predatorThreat);
+    assert.deepEqual(snaps.rock.roleCounts, snaps.paper.roleCounts);
+    assert.deepEqual(snaps.paper.roleCounts, snaps.scissors.roleCounts);
+
+    // Check radial distances match identically for every slot across all 3 factions
+    for (let idx = 0; idx < 11; idx++) {
+      const rA = sim.athletes.find((a) => a.id === `rock_sym_${String(idx + 1).padStart(2, '0')}`)!;
+      const pA = sim.athletes.find((a) => a.id === `paper_sym_${String(idx + 1).padStart(2, '0')}`)!;
+      const sA = sim.athletes.find((a) => a.id === `scissors_sym_${String(idx + 1).padStart(2, '0')}`)!;
+      const dr = Math.hypot(rA.x, rA.z);
+      const dp = Math.hypot(pA.x, pA.z);
+      const ds = Math.hypot(sA.x, sA.z);
+      assert.ok(
+        Math.abs(dr - dp) < 1e-4 && Math.abs(dp - ds) < 1e-4,
+        `Tick ${stepTarget} slot ${idx + 1}: radial symmetry violated (${dr.toFixed(5)}, ${dp.toFixed(5)}, ${ds.toFixed(5)})`,
+      );
+    }
+  }
+
+  console.log(
+    '[PASS] Test 11: Exact 120-degree rotational symmetry verified for strategic world models, doctrine/phase selection, role assignment, and live steering.',
+  );
+}
+
+function testPreyPreservationScenario(): void {
+  const baseProfiles = createInitialAthletes();
+  const coaches = createInitialCoaches();
+
+  // 6 Rock athletes, 1 lone surviving Scissors (Rock's prey), 5 Paper (Rock's predators)
+  const subset: AthleteProfile[] = [
+    ...baseProfiles.filter((p) => p.faction === 'rock').slice(0, 6),
+    ...baseProfiles.filter((p) => p.faction === 'scissors').slice(0, 1),
+    ...baseProfiles.filter((p) => p.faction === 'paper').slice(0, 5),
+  ];
+
+  const sim = new BattleSimulation(
+    'PREY-PRESERVE-TEST',
+    1,
+    1,
+    1,
+    subset,
+    coaches,
+    90210,
+  );
+
+  // Position Rock near origin, lone Scissors between Rock and Paper, Paper approaching
+  const rocks = sim.athletes.filter((a) => a.faction === 'rock');
+  const loneScissors = sim.athletes.find((a) => a.faction === 'scissors')!;
+  const papers = sim.athletes.filter((a) => a.faction === 'paper');
+
+  rocks.forEach((a, i) => {
+    a.x = -5 + i * 1.4;
+    a.z = -10;
+    a.vx = 0;
+    a.vz = 0;
+  });
+  loneScissors.x = 0;
+  loneScissors.z = 1;
+  loneScissors.vx = 0;
+  loneScissors.vz = 0;
+  papers.forEach((a, i) => {
+    a.x = -4 + i * 2.0;
+    a.z = 9;
+    a.vx = 0;
+    a.vz = -2;
+  });
+
+  // Step 20 ticks (~0.67s) so coach re-evaluates and applies restraint
+  for (let t = 0; t < 20; t++) {
+    sim.stepFixed();
+  }
+
+  const rockSnap = sim.getStrategicSnapshots().rock;
+  assert.ok(
+    rockSnap.preyPreservation >= 0.65,
+    `Rock preyPreservation must spike with 1 surviving Scissors & 5 Paper (got ${rockSnap.preyPreservation})`,
+  );
+  assert.equal(
+    rockSnap.phase,
+    'PROTECTOR_CRISIS',
+    `Rock must enter PROTECTOR_CRISIS with 1 prey & 5 predators (got ${rockSnap.phase})`,
+  );
+  assert.ok(
+    rockSnap.doctrine === 'protected_prey' || rockSnap.doctrine === 'living_shield',
+    `Rock must adopt protected_prey or living_shield in protector crisis (got ${rockSnap.doctrine})`,
+  );
+
+  const avgRestraint =
+    rocks.filter((r) => r.alive).reduce((s, r) => s + r.strategicRestraint, 0) /
+    Math.max(1, rocks.filter((r) => r.alive).length);
+  assert.ok(
+    avgRestraint >= 0.5,
+    `Rock athletes must apply substantial strategic restraint (avg=${avgRestraint.toFixed(2)})`,
+  );
+
+  console.log(
+    `[PASS] Test 12: Prey preservation verified (1 prey + 5 predators -> phase=${rockSnap.phase}, doctrine=${rockSnap.doctrine}, preyPreservation=${rockSnap.preyPreservation}, avgRestraint=${avgRestraint.toFixed(2)}).`,
+  );
+}
+
+function testTransitionToTotalExecution(): void {
+  const baseProfiles = createInitialAthletes();
+  const coaches = createInitialCoaches();
+
+  // 5 Rock, 4 Scissors, 1 Paper (placed right on top of a Scissors so Paper is wiped on tick 1)
+  const subset: AthleteProfile[] = [
+    ...baseProfiles.filter((p) => p.faction === 'rock').slice(0, 5),
+    ...baseProfiles.filter((p) => p.faction === 'scissors').slice(0, 4),
+    ...baseProfiles.filter((p) => p.faction === 'paper').slice(0, 1),
+  ];
+
+  const sim = new BattleSimulation(
+    'EXECUTION-TEST',
+    1,
+    1,
+    1,
+    subset,
+    coaches,
+    112233,
+  );
+
+  const rocks = sim.athletes.filter((a) => a.faction === 'rock');
+  const scissors = sim.athletes.filter((a) => a.faction === 'scissors');
+  const lastPaper = sim.athletes.find((a) => a.faction === 'paper')!;
+
+  rocks.forEach((a, i) => {
+    a.x = -6 + i * 2.5;
+    a.z = -12;
+  });
+  scissors.forEach((a, i) => {
+    a.x = -3 + i * 2.2;
+    a.z = 8;
+  });
+  // Place last Paper directly in contact with scissors[0]
+  lastPaper.x = scissors[0].x + 0.3;
+  lastPaper.z = scissors[0].z;
+
+  const res = sim.stepFixed();
+  assert.equal(sim.getAliveCounts().paper, 0, 'Final Paper must be eliminated on tick 1');
+
+  const rockSnap = sim.getStrategicSnapshots().rock;
+  assert.equal(rockSnap.phase, 'EXECUTION', 'Rock must immediately enter EXECUTION once Paper is eliminated');
+  assert.equal(rockSnap.doctrine, 'total_execution', 'Rock must immediately switch to total_execution');
+  assert.equal(rockSnap.preyPreservation, 0, 'Prey preservation must drop to 0 with no predators left');
+  assert.ok(
+    (rockSnap.roleCounts.endgame_finisher ?? 0) >= 1,
+    'Rock must assign endgame_finisher roles during Total Execution',
+  );
+  assert.ok(
+    res.newStrategicEvents.some(
+      (e) => e.faction === 'rock' && e.type === 'predator_eliminated',
+    ),
+    'predator_eliminated StrategicEvent must fire for Rock',
+  );
+
+  console.log(
+    `[PASS] Test 13: Immediate transition to Total Execution verified upon final predator elimination (roleCounts=${JSON.stringify(rockSnap.roleCounts)}).`,
+  );
+}
+
+function testTransitionToDesperateSurvival(): void {
+  const baseProfiles = createInitialAthletes();
+  const coaches = createInitialCoaches();
+
+  // 5 Rock, 1 Scissors (in contact with rock[0]), 4 Paper -> Rock prematurely wipes out last Scissors
+  const subset: AthleteProfile[] = [
+    ...baseProfiles.filter((p) => p.faction === 'rock').slice(0, 5),
+    ...baseProfiles.filter((p) => p.faction === 'scissors').slice(0, 1),
+    ...baseProfiles.filter((p) => p.faction === 'paper').slice(0, 4),
+  ];
+
+  const sim = new BattleSimulation(
+    'SURVIVAL-TEST',
+    1,
+    1,
+    1,
+    subset,
+    coaches,
+    445566,
+  );
+
+  const rocks = sim.athletes.filter((a) => a.faction === 'rock');
+  const lastScissors = sim.athletes.find((a) => a.faction === 'scissors')!;
+  const papers = sim.athletes.filter((a) => a.faction === 'paper');
+
+  rocks.forEach((a, i) => {
+    a.x = -4 + i * 2.0;
+    a.z = -8;
+  });
+  lastScissors.x = rocks[0].x + 0.25;
+  lastScissors.z = rocks[0].z;
+  papers.forEach((a, i) => {
+    a.x = -4 + i * 2.5;
+    a.z = 11;
+  });
+
+  const res = sim.stepFixed();
+  assert.equal(sim.getAliveCounts().scissors, 0, 'Final Scissors must be eliminated');
+
+  const rockSnap = sim.getStrategicSnapshots().rock;
+  assert.equal(
+    rockSnap.phase,
+    'DESPERATE_SURVIVAL',
+    'Rock must immediately enter DESPERATE_SURVIVAL with 0 prey & 4 predators',
+  );
+  assert.equal(
+    rockSnap.doctrine,
+    'scattered_survival',
+    'Rock must immediately switch to scattered_survival',
+  );
+  assert.equal(
+    rockSnap.roleCounts.escape_runner,
+    5,
+    'All surviving Rock athletes must become escape_runner in Scattered Survival',
+  );
+  assert.ok(
+    res.newStrategicEvents.some(
+      (e) => e.faction === 'rock' && e.type === 'premature_prey_wipe',
+    ),
+    'premature_prey_wipe event must fire when Rock wipes out final Scissors with 4 Paper alive',
+  );
+  assert.ok(
+    res.newStrategicEvents.some(
+      (e) => e.faction === 'rock' && e.type === 'desperate_survival',
+    ),
+    'desperate_survival event must fire for Rock',
+  );
+
+  console.log(
+    '[PASS] Test 14: Premature prey wipeout detection and immediate transition to Scattered Survival (all escape_runner) verified.',
+  );
+}
+
+function testCooldownsAndAntiStalemate(): void {
+  const athletes = createInitialAthletes();
+  const coaches = createInitialCoaches();
+
+  let maxSwitchesPerMatch = 0;
+  let timeLimitCount = 0;
+  for (let i = 0; i < 30; i++) {
+    const { sim, archive } = runHeadlessMatch(
+      `COOL-${i + 1}`,
+      1,
+      1,
+      1,
+      athletes,
+      coaches,
+      7000 + i * 37,
+    );
+    assert.equal(sim.finished, true);
+    assert.ok(sim.tickCount <= MAX_SIM_TICKS);
+    if (archive.drawReason === 'time_limit') timeLimitCount += 1;
+
+    const tel = archive.strategicTelemetry!;
+    for (const f of FACTION_LIST) {
+      const switches = tel.doctrineSwitches[f];
+      if (switches > maxSwitchesPerMatch) maxSwitchesPerMatch = switches;
+      // Ensure hysteresis + cooldown prevent excessive thrashing
+      const maxAllowed = Math.max(6, Math.ceil(archive.durationSeconds / 1.5) + 3);
+      assert.ok(
+        switches <= maxAllowed,
+        `Excessive doctrine oscillation detected for ${f}: ${switches} switches in ${archive.durationSeconds}s`,
+      );
+    }
+  }
+
+  assert.equal(
+    timeLimitCount,
+    0,
+    'Anti-deadlock urgency & overtime should prevent time-limit stalemates across normal 30-match sample',
+  );
+
+  console.log(
+    `[PASS] Test 15: Doctrine cooldowns, hysteresis, and anti-stalemate verified across 30 matches (max switches=${maxSwitchesPerMatch}, time_limit stalemates=${timeLimitCount}).`,
+  );
+}
+
+function testCoachLearningAndIdentity(): void {
+  const athletes = createInitialAthletes();
+  const initialCoaches = createInitialCoaches();
+  let coaches = createInitialCoaches();
+  const standings = createInitialStandings();
+
+  // Verify determinism and bounded updates over 40 matches
+  for (let i = 0; i < 40; i++) {
+    const { archive } = runHeadlessMatch(
+      `LEARN-${i + 1}`,
+      1,
+      1,
+      1,
+      athletes,
+      coaches,
+      50000 + i * 19,
+      standings,
+    );
+    const prevCoaches = coaches;
+    const nextA = {
+      rock: adaptCoachAfterMatch(prevCoaches.rock, archive, standings, prevCoaches),
+      paper: adaptCoachAfterMatch(prevCoaches.paper, archive, standings, prevCoaches),
+      scissors: adaptCoachAfterMatch(prevCoaches.scissors, archive, standings, prevCoaches),
+    };
+    const nextB = {
+      rock: adaptCoachAfterMatch(prevCoaches.rock, archive, standings, prevCoaches),
+      paper: adaptCoachAfterMatch(prevCoaches.paper, archive, standings, prevCoaches),
+      scissors: adaptCoachAfterMatch(prevCoaches.scissors, archive, standings, prevCoaches),
+    };
+    assert.deepEqual(nextA, nextB, 'Coach learning must be 100% deterministic');
+    coaches = nextA;
+
+    for (const f of FACTION_LIST) {
+      const l = coaches[f].learning;
+      assert.ok(
+        l.preyPreservationBias >= -0.25 && l.preyPreservationBias <= 0.25,
+        `preyPreservationBias must stay bounded [-0.25, 0.25] for ${f}`,
+      );
+      assert.ok(
+        l.betrayalTimingBias >= -0.25 && l.betrayalTimingBias <= 0.25,
+        `betrayalTimingBias must stay bounded [-0.25, 0.25] for ${f}`,
+      );
+      for (const d of DOCTRINE_LIST) {
+        assert.ok(
+          l.doctrinePreference[d] >= -0.42 && l.doctrinePreference[d] <= 0.42,
+          `doctrinePreference[${d}] must stay bounded [-0.42, 0.42]`,
+        );
+      }
+    }
+  }
+
+  // Distinct persistent personalities remain intact
+  assert.deepEqual(coaches.rock.personality, initialCoaches.rock.personality);
+  assert.deepEqual(coaches.paper.personality, initialCoaches.paper.personality);
+  assert.deepEqual(coaches.scissors.personality, initialCoaches.scissors.personality);
+  assert.ok(
+    coaches.rock.personality.patience > coaches.scissors.personality.patience &&
+      coaches.paper.personality.deception > coaches.rock.personality.deception &&
+      coaches.scissors.personality.riskTolerance > coaches.rock.personality.riskTolerance,
+    'Distinct coach personality identities must be preserved across seasons',
+  );
+
+  console.log(
+    '[PASS] Test 16: Deterministic, bounded coach learning and persistent coach personality identities verified across 40 matches.',
+  );
+}
+
+function run1000MatchStrategicBenchmark(): void {
+  const TOTAL_MATCHES = 1000;
   const athletes = createInitialAthletes();
   let coaches = createInitialCoaches();
   let standings = createInitialStandings();
@@ -555,6 +1395,18 @@ function run300MatchBenchmark(): void {
   const wins: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
   const elims: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
   const survivors: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const firstElimCount: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const prematureByFaction: Record<FactionId, number> = { rock: 0, paper: 0, scissors: 0 };
+  const doctrineTickTotals = createZeroDoctrineRecord();
+  const primaryDocMatches = createZeroDoctrineRecord();
+  const primaryDocWins = createZeroDoctrineRecord();
+
+  let totalDoctrineTicks = 0;
+  let matchesWithPrematureWipe = 0;
+  let early250Premature = 0;
+  let late250Premature = 0;
+  let totalBaits = 0;
+  let totalFacilitatedWipes = 0;
   let draws = 0;
   let arenaWipeoutDraws = 0;
   let timeLimitDraws = 0;
@@ -572,6 +1424,8 @@ function run300MatchBenchmark(): void {
       matchInWeek,
       athletes,
       coaches,
+      undefined,
+      standings,
     );
 
     assert.equal(sim.finished, true);
@@ -589,9 +1443,34 @@ function run300MatchBenchmark(): void {
       wins[archive.winner] += 1;
     }
 
+    const tel = archive.strategicTelemetry!;
+    if (tel.firstEliminatedFaction) {
+      firstElimCount[tel.firstEliminatedFaction] += 1;
+    }
+    if (tel.prematurePreyWipeouts.length > 0) {
+      matchesWithPrematureWipe += 1;
+      if (i < 250) early250Premature += 1;
+      if (i >= TOTAL_MATCHES - 250) late250Premature += 1;
+      for (const f of tel.prematurePreyWipeouts) {
+        prematureByFaction[f] += 1;
+      }
+    }
+    totalFacilitatedWipes += tel.predatorWipeFacilitated.length;
+
     for (const f of FACTION_LIST) {
       elims[f] += archive.eliminationsByFaction[f];
       survivors[f] += archive.finalCounts[f];
+      totalBaits += tel.successfulBaits[f];
+
+      const pDoc = tel.primaryDoctrine[f];
+      primaryDocMatches[pDoc] += 1;
+      if (!archive.isDraw && archive.winner === f) {
+        primaryDocWins[pDoc] += 1;
+      }
+      for (const d of DOCTRINE_LIST) {
+        doctrineTickTotals[d] += tel.doctrineTicks[f][d];
+        totalDoctrineTicks += tel.doctrineTicks[f][d];
+      }
 
       standings[f].matches += 1;
       standings[f].eliminations += archive.eliminationsByFaction[f];
@@ -621,14 +1500,13 @@ function run300MatchBenchmark(): void {
       }
     }
 
-    // Adapt coaches identically to live league play
+    const prevCoaches = coaches;
     coaches = {
-      rock: adaptCoachAfterMatch(coaches.rock, archive, standings),
-      paper: adaptCoachAfterMatch(coaches.paper, archive, standings),
-      scissors: adaptCoachAfterMatch(coaches.scissors, archive, standings),
+      rock: adaptCoachAfterMatch(prevCoaches.rock, archive, standings, prevCoaches),
+      paper: adaptCoachAfterMatch(prevCoaches.paper, archive, standings, prevCoaches),
+      scissors: adaptCoachAfterMatch(prevCoaches.scissors, archive, standings, prevCoaches),
     };
 
-    // Advance infinite season schedule
     matchInWeek += 1;
     if (matchInWeek > MATCHES_PER_WEEK) {
       matchInWeek = 1;
@@ -641,19 +1519,21 @@ function run300MatchBenchmark(): void {
     }
   }
 
-  const pct = (n: number) => `${((n / TOTAL_MATCHES) * 100).toFixed(2)}%`;
+  const pct = (n: number, denom = TOTAL_MATCHES) =>
+    `${((n / Math.max(1, denom)) * 100).toFixed(2)}%`;
   const avg = (n: number) => (n / TOTAL_MATCHES).toFixed(2);
 
-  console.log('\n=== 300-MATCH HEADLESS BENCHMARK (30Hz Fixed Timestep, Adaptive Coaches) ===');
-  console.log(`Matches Simulated: ${TOTAL_MATCHES}`);
+  console.log('\n=== 1,000-MATCH PREDATOR-PREY STRATEGIC BENCHMARK (30Hz Fixed Timestep) ===');
+  console.log(`Arena Version: ${CURRENT_ARENA_VERSION} (R=${HEX_CIRCUMRADIUS}m, Area=${HEX_PLAYABLE_AREA.toFixed(2)}m^2)`);
+  console.log(`Matches Simulated: ${TOTAL_MATCHES} (${season - 1} full seasons+)`);
   console.log(
-    `Rock:     ${wins.rock} wins (${pct(wins.rock)}) | ${elims.rock} total elims (${avg(elims.rock)}/match) | ${avg(survivors.rock)} avg survivors`,
+    `Rock:     ${wins.rock} wins (${pct(wins.rock)}) | ${avg(elims.rock)} elims/match | ${avg(survivors.rock)} avg survivors | 1st-out: ${firstElimCount.rock} (${pct(firstElimCount.rock)})`,
   );
   console.log(
-    `Paper:    ${wins.paper} wins (${pct(wins.paper)}) | ${elims.paper} total elims (${avg(elims.paper)}/match) | ${avg(survivors.paper)} avg survivors`,
+    `Paper:    ${wins.paper} wins (${pct(wins.paper)}) | ${avg(elims.paper)} elims/match | ${avg(survivors.paper)} avg survivors | 1st-out: ${firstElimCount.paper} (${pct(firstElimCount.paper)})`,
   );
   console.log(
-    `Scissors: ${wins.scissors} wins (${pct(wins.scissors)}) | ${elims.scissors} total elims (${avg(elims.scissors)}/match) | ${avg(survivors.scissors)} avg survivors`,
+    `Scissors: ${wins.scissors} wins (${pct(wins.scissors)}) | ${avg(elims.scissors)} elims/match | ${avg(survivors.scissors)} avg survivors | 1st-out: ${firstElimCount.scissors} (${pct(firstElimCount.scissors)})`,
   );
   console.log(
     `Draws:    ${draws} (${pct(draws)}) [arena_wipeout: ${arenaWipeoutDraws}, time_limit: ${timeLimitDraws}]`,
@@ -661,6 +1541,37 @@ function run300MatchBenchmark(): void {
   console.log(
     `Duration: avg ${avg(totalDuration)}s | min ${minDuration.toFixed(2)}s | max ${maxDuration.toFixed(2)}s | overtime rate: ${pct(overtimeMatches)} (${overtimeMatches}/${TOTAL_MATCHES})`,
   );
+  console.log(
+    `Premature Prey Wipeouts: ${matchesWithPrematureWipe}/${TOTAL_MATCHES} matches (${pct(matchesWithPrematureWipe)}) [Rock ${prematureByFaction.rock}, Paper ${prematureByFaction.paper}, Scissors ${prematureByFaction.scissors}] | Trend: First 250=${pct(early250Premature, 250)} -> Last 250=${pct(late250Premature, 250)}`,
+  );
+  console.log(
+    `Indirect Warfare Events: ${totalBaits} successful baits | ${totalFacilitatedWipes} facilitated predator wipeouts`,
+  );
+
+  console.log('\nDoctrine Usage & Win Rate by Primary Doctrine:');
+  for (const d of DOCTRINE_LIST) {
+    const tickShare = pct(doctrineTickTotals[d], totalDoctrineTicks);
+    const uses = primaryDocMatches[d];
+    const docWinRate = uses > 0 ? pct(primaryDocWins[d], uses) : 'N/A';
+    console.log(
+      `  ${DOCTRINE_PROFILES[d].label.padEnd(20)} | tick share: ${tickShare.padStart(6)} | primary matches: ${String(uses).padStart(4)} | win rate: ${docWinRate}`,
+    );
+  }
+
+  console.log('\nCoach Learning Trends After 1,000 Matches:');
+  for (const f of FACTION_LIST) {
+    const c = coaches[f];
+    const rankedDocs = [...DOCTRINE_LIST]
+      .filter((d) => d !== 'total_execution' && d !== 'scattered_survival')
+      .sort((a, b) => c.learning.doctrinePreference[b] - c.learning.doctrinePreference[a]);
+    const top2 = rankedDocs
+      .slice(0, 2)
+      .map((d) => `${DOCTRINE_PROFILES[d].shortLabel}(${c.learning.doctrinePreference[d].toFixed(2)})`)
+      .join(', ');
+    console.log(
+      `  ${c.name.padEnd(22)} (${f.toUpperCase()}) | preyBias=${c.learning.preyPreservationBias.toFixed(3)} | betrayBias=${c.learning.betrayalTimingBias.toFixed(3)} | topDocs=[${top2}] | baits=${c.learning.successfulBaits} | premature=${c.learning.prematureWipeoutsCommitted} | facWipes=${c.learning.predatorWipesFacilitated}`,
+    );
+  }
 }
 
 async function main(): Promise<void> {
@@ -669,7 +1580,17 @@ async function main(): Promise<void> {
   testMultipleAttackersOneVictim();
   await testRenderedVsHeadlessEquivalence();
   await testFinalisationGuardsAndConcurrentFastForward();
-  run300MatchBenchmark();
+  testHexagonalBoundariesAndCorners();
+  testAllCoachFormationsAndSymmetry();
+  testHexagonalOvertimeContraction();
+  await testLegacySaveCompatibility();
+  testStrategicRotationalSymmetry();
+  testPreyPreservationScenario();
+  testTransitionToTotalExecution();
+  testTransitionToDesperateSurvival();
+  testCooldownsAndAntiStalemate();
+  testCoachLearningAndIdentity();
+  run1000MatchStrategicBenchmark();
   console.log('\nALL SIMULATION VERIFICATION TESTS PASSED.');
 }
 

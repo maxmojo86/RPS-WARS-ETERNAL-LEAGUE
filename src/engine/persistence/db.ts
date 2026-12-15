@@ -5,6 +5,7 @@ import {
   LeaguePersistentState,
   MatchArchiveRecord,
 } from '../../types/league';
+import { normalizeCoachState } from '../simulation/coachAI';
 
 const DB_NAME = 'rps_wars_eternal_league_v1';
 const DB_VERSION = 1;
@@ -151,6 +152,11 @@ class EternalLeagueDB {
       if (standing && typeof standing.draws !== 'number') {
         standing.draws = 0;
       }
+      if (leagueState.coaches?.[faction]) {
+        leagueState.coaches[faction] = normalizeCoachState(
+          leagueState.coaches[faction],
+        );
+      }
     }
 
     if (typeof commentatorMemory.allTimeDraws !== 'number') {
@@ -162,6 +168,7 @@ class EternalLeagueDB {
       return {
         ...m,
         seed: typeof m.seed === 'number' ? m.seed : 0,
+        arenaVersion: m.arenaVersion ?? 'classic_rectangular_v1',
         isDraw,
         drawReason: m.drawReason ?? (isDraw ? 'arena_wipeout' : null),
         tiedFactions: Array.isArray(m.tiedFactions) ? m.tiedFactions : [],

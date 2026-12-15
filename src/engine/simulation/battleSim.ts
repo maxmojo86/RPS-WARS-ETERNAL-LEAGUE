@@ -1,28 +1,114 @@
 import {
+  ArenaVersion,
   AthleteAIState,
   AthleteProfile,
+  AthleteTacticalRole,
   CoachState,
   CoachTacticId,
   DrawReason,
   EliminationEvent,
   FactionId,
+  FactionStanding,
+  FactionStrategicSnapshot,
   LiveAthleteState,
   MatchArchiveRecord,
+  MatchStrategicTelemetry,
+  StrategicDoctrineId,
+  StrategicEvent,
 } from '../../types/league';
-import { TACTIC_PROFILES } from './coachAI';
+import {
+  closestPointInHexagon,
+  computeHexBoundaryAvoidance,
+  CURRENT_ARENA_VERSION,
+  FACTION_SECTORS,
+  getOvertimeHexState,
+  HEX_AVOIDANCE_MARGIN,
+  HEX_BOUNDARY_MARGIN,
+  HEX_CIRCUMRADIUS,
+  localFactionToWorld,
+} from './arenaGeometry';
+import {
+  buildFactionStrategicSnapshot,
+  CoachRuntimeState,
+  createZeroDoctrineRecord,
+  DOCTRINE_LIST,
+  DOCTRINE_PROFILES,
+  evaluateCoachStrategy,
+  FactionWorldModel,
+  normalizeCoachState,
+  TACTIC_PROFILES,
+} from './coachAI';
 import { calculateAthleteMatchFantasyPoints } from './fantasyScoring';
 import { beats, FACTION_LIST, FACTIONS } from './leagueData';
 import { hashSeed, hashToUnitFloat } from './prng';
 
 export const SIM_FIXED_DT = 1 / 30; // Authoritative 30Hz simulation timestep
 export const MAX_SIM_TICKS = 3600; // 120 seconds maximum duration before explicit stalemate draw
-export const ARENA_HALF_W = 28; // X: -28 to +28 (56m)
-export const ARENA_HALF_D = 19; // Z: -19 to +19 (38m)
 export const ELIM_RADIUS = 1.48;
 export const OVERTIME_START_SEC = 36;
+const COACH_EVAL_INTERVAL_TICKS = 15; // 2Hz strategic reassessment (+ immediate on wipeout/elim triggers)
+
+export function getFormationLocalOffset(
+  style: (typeof TACTIC_PROFILES)[CoachTacticId]['formationStyle'],
+  idx: number,
+  groupSize: number,
+): { fwd: number; lat: number } {
+  if (style === 'wedge') {
+    const slots: ReadonlyArray<{ fwd: number; lat: number }> = [
+      { fwd: 3.1, lat: 0 },
+      { fwd: 1.7, lat: -1.9 },
+      { fwd: 1.7, lat: 1.9 },
+      { fwd: 0.2, lat: -3.2 },
+      { fwd: 0.2, lat: 0 },
+      { fwd: 0.2, lat: 3.2 },
+      { fwd: -1.3, lat: -4.2 },
+      { fwd: -1.3, lat: 0 },
+      { fwd: -1.3, lat: 4.2 },
+      { fwd: -2.8, lat: -2.3 },
+      { fwd: -2.8, lat: 2.3 },
+    ];
+    if (idx < slots.length) return slots[idx];
+  } else if (style === 'phalanx') {
+    const row = idx < 5 ? 0 : idx < 9 ? 1 : 2;
+    const rowCount = row === 0 ? 5 : row === 1 ? 4 : 2;
+    const posInRow = row === 0 ? idx : row === 1 ? idx - 5 : idx - 9;
+    const spacing = row === 0 ? 1.9 : row === 1 ? 1.95 : 2.4;
+    return {
+      fwd: 1.6 - row * 1.6,
+      lat: (posInRow - (rowCount - 1) / 2) * spacing,
+    };
+  } else if (style === 'wings') {
+    if (idx === 0) {
+      return { fwd: 2.2, lat: 0 };
+    }
+    const pair = Math.floor((idx - 1) / 2);
+    const side = idx % 2 === 1 ? -1 : 1;
+    return {
+      fwd: 1.4 - pair * 1.15,
+      lat: side * (3.1 + (pair % 3) * 1.05),
+    };
+  } else if (style === 'dispersed') {
+    const angle = (idx / Math.max(1, groupSize)) * Math.PI * 2;
+    return {
+      fwd: Math.cos(angle) * 3.1,
+      lat: Math.sin(angle) * 4.8,
+    };
+  }
+
+  // chevron (balanced_press) and fallback
+  const row = idx < 4 ? 0 : idx < 8 ? 1 : 2;
+  const rowCount = row === 0 ? 4 : row === 1 ? 4 : 3;
+  const posInRow = row === 0 ? idx : row === 1 ? idx - 4 : idx - 8;
+  const spacing = row === 0 ? 2.3 : row === 1 ? 2.7 : 2.9;
+  return {
+    fwd: 2.0 - row * 1.7,
+    lat: (posInRow - (rowCount - 1) / 2) * spacing,
+  };
+}
 
 export interface BattleStepResult {
   newEliminations: EliminationEvent[];
+  newStrategicEvents: StrategicEvent[];
   finished: boolean;
   isDraw: boolean;
   drawReason: DrawReason;
@@ -36,11 +122,28 @@ interface CollisionCandidate {
   closingSpeed: number;
 }
 
+interface BaitMark {
+  baitFaction: FactionId;
+  baitRunnerName: string;
+  time: number;
+}
+
+interface FormationChangeWatch {
+  time: number;
+  losses: number;
+  counted: boolean;
+}
+
 const EPSILON = 1e-9;
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
 
 export class BattleSimulation {
   public readonly matchId: string;
   public readonly seed: number;
+  public readonly arenaVersion: ArenaVersion = CURRENT_ARENA_VERSION;
   public readonly season: number;
   public readonly week: number;
   public readonly matchInWeek: number;
@@ -49,14 +152,21 @@ export class BattleSimulation {
   public athletes: LiveAthleteState[] = [];
   /** Canonical ID-sorted view used internally so floating-point sums and scans are 100% order-invariant. */
   private canonicalAthletes: LiveAthleteState[] = [];
+  private athleteSlotIndex = new Map<string, number>();
   public profileMap = new Map<string, AthleteProfile>();
+  public coaches: Record<FactionId, CoachState>;
+  private standings?: Record<FactionId, FactionStanding>;
   public tactics: Record<FactionId, CoachTacticId>;
+  public openingDoctrines: Record<FactionId, StrategicDoctrineId>;
+  public coachRuntime: Record<FactionId, CoachRuntimeState>;
+  private latestWorldModels: Partial<Record<FactionId, FactionWorldModel>> = {};
 
   public tickCount = 0;
   public clock = 0;
   public overtimeActive = false;
-  public overtimeRadius = 34;
+  public overtimeRadius = HEX_CIRCUMRADIUS;
   public eliminationsLog: EliminationEvent[] = [];
+  public strategicEventsLog: StrategicEvent[] = [];
   public factionEliminationOrder: FactionId[] = [];
   public factionEliminationBatches: Array<{ tick: number; factions: FactionId[] }> = [];
   public finished = false;
@@ -65,7 +175,59 @@ export class BattleSimulation {
   public winner: FactionId | null = null;
   public tiedFactions: FactionId[] = [];
   public crowdHype = 38;
+
   private elimCounter = 0;
+  private stratEventCounter = 0;
+  private lastElimTime = 0;
+  private needsCoachEval = true;
+
+  // Strategic telemetry & live interaction tracking
+  private doctrineTicks: Record<FactionId, Record<StrategicDoctrineId, number>> = {
+    rock: createZeroDoctrineRecord(),
+    paper: createZeroDoctrineRecord(),
+    scissors: createZeroDoctrineRecord(),
+  };
+  private doctrineLosses: Record<FactionId, Record<StrategicDoctrineId, number>> = {
+    rock: createZeroDoctrineRecord(),
+    paper: createZeroDoctrineRecord(),
+    scissors: createZeroDoctrineRecord(),
+  };
+  private doctrineSwitches: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private successfulBaits: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private successfulEscapes: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private failedFormationChanges: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private betrayalTimingScore: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
+  private prematurePreyWipeouts = new Set<FactionId>();
+  private predatorWipeFacilitated = new Set<FactionId>();
+  private baitedPredators = new Map<string, BaitMark>();
+  private athleteInDanger = new Set<string>();
+  private recentFormationWatch: Partial<Record<FactionId, FormationChangeWatch>> = {};
+  private betrayalEnteredAt: Partial<Record<FactionId, number>> = {};
+  private betrayalLosses: Record<FactionId, number> = {
+    rock: 0,
+    paper: 0,
+    scissors: 0,
+  };
 
   constructor(
     matchId: string,
@@ -75,6 +237,7 @@ export class BattleSimulation {
     profiles: AthleteProfile[],
     coaches: Record<FactionId, CoachState>,
     seed?: number,
+    standings?: Record<FactionId, FactionStanding>,
   ) {
     this.matchId = matchId;
     this.season = season;
@@ -84,11 +247,30 @@ export class BattleSimulation {
       seed !== undefined
         ? seed >>> 0
         : hashSeed('rps_wars_eternal_sim_v2', matchId, season, week, matchInWeek);
+    this.standings = standings;
+
+    this.coaches = {
+      rock: normalizeCoachState(coaches.rock),
+      paper: normalizeCoachState(coaches.paper),
+      scissors: normalizeCoachState(coaches.scissors),
+    };
 
     this.tactics = {
-      rock: coaches.rock.currentTactic,
-      paper: coaches.paper.currentTactic,
-      scissors: coaches.scissors.currentTactic,
+      rock: this.coaches.rock.currentTactic,
+      paper: this.coaches.paper.currentTactic,
+      scissors: this.coaches.scissors.currentTactic,
+    };
+
+    this.openingDoctrines = {
+      rock: this.coaches.rock.currentDoctrine,
+      paper: this.coaches.paper.currentDoctrine,
+      scissors: this.coaches.scissors.currentDoctrine,
+    };
+
+    this.coachRuntime = {
+      rock: this.createCoachRuntime('rock'),
+      paper: this.createCoachRuntime('paper'),
+      scissors: this.createCoachRuntime('scissors'),
     };
 
     for (const p of profiles) {
@@ -96,16 +278,33 @@ export class BattleSimulation {
     }
 
     this.spawnFormations(profiles);
+    // Run initial tick-0 strategic assessment so kickoff snapshot already carries live roles & world model
+    this.evaluateAllCoaches(0, []);
+    this.needsCoachEval = false;
+  }
+
+  private createCoachRuntime(faction: FactionId): CoachRuntimeState {
+    const coach = this.coaches[faction];
+    return {
+      faction,
+      formation: coach.currentTactic,
+      doctrine: coach.currentDoctrine,
+      phase: 'OPENING',
+      lastDoctrineSwitchTime: -10,
+      lastFormationSwitchTime: -10,
+      lastRestraintEventTime: -12,
+      objective: `${DOCTRINE_PROFILES[coach.currentDoctrine].description}`,
+      lastInstruction: `Opening: ${TACTIC_PROFILES[coach.currentTactic].label} + ${DOCTRINE_PROFILES[coach.currentDoctrine].label}`,
+      predatorThreat: 0.35,
+      preyPreservation: 0.35,
+      urgency: 0,
+      rolesByAthleteId: new Map(),
+      baitRunnerIds: [],
+      arrows: [],
+    };
   }
 
   private spawnFormations(profiles: AthleteProfile[]): void {
-    // Equilateral triad anchor zones around the championship pitch
-    const anchors: Record<FactionId, { cx: number; cz: number }> = {
-      rock: { cx: -17.5, cz: 9.5 },
-      paper: { cx: 17.5, cz: 9.5 },
-      scissors: { cx: 0, cz: -13.2 },
-    };
-
     // Group by faction and sort canonically by ID so formation slot assignment
     // is completely independent of the caller's profiles array ordering.
     const byFaction: Record<FactionId, AthleteProfile[]> = {
@@ -124,65 +323,37 @@ export class BattleSimulation {
 
     for (const faction of FACTION_LIST) {
       const group = byFaction[faction];
-      const anchor = anchors[faction];
+      const sector = FACTION_SECTORS[faction];
       const tactic = TACTIC_PROFILES[this.tactics[faction]];
-
-      // Forward unit vector pointing from faction anchor toward pitch center (0, 0)
-      const distToCenter = Math.hypot(-anchor.cx, -anchor.cz) || 1;
-      const fx = -anchor.cx / distToCenter;
-      const fz = -anchor.cz / distToCenter;
-      // Right lateral unit vector perpendicular to forward
-      const rx = -fz;
-      const rz = fx;
-      // Three.js rotation.y convention: local +Z is forward -> atan2(vx, vz)
-      const facing = Math.atan2(fx, fz);
+      const facing = sector.facing;
 
       group.forEach((profile, idx) => {
-        let fwd = 0;
-        let lat = 0;
-
-        if (tactic.formationStyle === 'wedge') {
-          const row = Math.floor(idx / 3);
-          const col = (idx % 3) - 1;
-          fwd = 3.2 - row * 1.65 - Math.abs(col) * 0.8;
-          lat = col * (2.2 + row * 0.75);
-        } else if (tactic.formationStyle === 'phalanx') {
-          const row = idx < 5 ? 0 : idx < 9 ? 1 : 2;
-          const rowCount = row === 0 ? 5 : row === 1 ? 4 : 2;
-          const posInRow = row === 0 ? idx : row === 1 ? idx - 5 : idx - 9;
-          fwd = 1.4 - row * 1.4;
-          lat = (posInRow - (rowCount - 1) / 2) * 1.85;
-        } else if (tactic.formationStyle === 'wings') {
-          const side = idx % 2 === 0 ? 1 : -1;
-          const rank = Math.floor(idx / 2);
-          fwd = 1.6 - rank * 1.1;
-          lat = side * (3.6 + (rank % 3) * 1.4);
-        } else if (tactic.formationStyle === 'dispersed') {
-          const angle = (idx / Math.max(1, group.length)) * Math.PI * 2;
-          fwd = Math.cos(angle) * 3.2;
-          lat = Math.sin(angle) * 5.6;
-        } else {
-          // chevron
-          const row = idx < 4 ? 0 : idx < 8 ? 1 : 2;
-          const rowCount = row === 0 ? 4 : row === 1 ? 4 : 3;
-          const posInRow = row === 0 ? idx : row === 1 ? idx - 4 : idx - 8;
-          fwd = 2.0 - row * 1.6;
-          lat = (posInRow - (rowCount - 1) / 2) * 2.55;
-        }
-
-        // Seeded, per-athlete deterministic jitter (independent of array order)
-        const jitterX = (hashToUnitFloat(this.seed, 'spawn_jx', profile.id) - 0.5) * 0.9;
-        const jitterZ = (hashToUnitFloat(this.seed, 'spawn_jz', profile.id) - 0.5) * 0.9;
-        const stridePhase =
-          hashToUnitFloat(this.seed, 'spawn_stride', profile.id) * Math.PI * 2;
-
-        const worldX = Math.max(
-          -ARENA_HALF_W + 2,
-          Math.min(ARENA_HALF_W - 2, anchor.cx + fx * fwd + rx * lat + jitterX),
+        this.athleteSlotIndex.set(profile.id, idx);
+        const base = getFormationLocalOffset(
+          tactic.formationStyle,
+          idx,
+          group.length,
         );
-        const worldZ = Math.max(
-          -ARENA_HALF_D + 2,
-          Math.min(ARENA_HALF_D - 2, anchor.cz + fz * fwd + rz * lat + jitterZ),
+
+        // Slot-symmetric deterministic micro-jitter in local faction coordinates:
+        // preserves exact 120-degree rotational symmetry across all three factions.
+        const jitterFwd =
+          (hashToUnitFloat(this.seed, 'spawn_slot_fwd', idx) - 0.5) * 0.54;
+        const jitterLat =
+          (hashToUnitFloat(this.seed, 'spawn_slot_lat', idx) - 0.5) * 0.54;
+        const stridePhase =
+          hashToUnitFloat(this.seed, 'spawn_stride_slot', idx) * Math.PI * 2;
+
+        const rawWorld = localFactionToWorld(
+          faction,
+          base.fwd + jitterFwd,
+          base.lat + jitterLat,
+        );
+        const legal = closestPointInHexagon(
+          rawWorld.x,
+          rawWorld.z,
+          HEX_CIRCUMRADIUS,
+          HEX_BOUNDARY_MARGIN + 0.5,
         );
 
         spawnedById.set(profile.id, {
@@ -190,8 +361,8 @@ export class BattleSimulation {
           faction,
           number: profile.number,
           name: profile.name,
-          x: worldX,
-          z: worldZ,
+          x: legal.x,
+          z: legal.z,
           vx: 0,
           vz: 0,
           facing,
@@ -201,6 +372,8 @@ export class BattleSimulation {
           stamina: 100,
           sprinting: false,
           aiState: 'HUNT',
+          tacticalRole: 'hunter',
+          strategicRestraint: 0,
           targetId: null,
           matchElims: 0,
           clutchElims: 0,
@@ -211,8 +384,6 @@ export class BattleSimulation {
       });
     }
 
-    // Preserve the exact input order in this.athletes while keeping a canonical
-    // ID-sorted array for order-invariant physics reductions.
     this.athletes = profiles.map((p) => spawnedById.get(p.id)!);
     this.canonicalAthletes = [...this.athletes].sort((a, b) =>
       a.id.localeCompare(b.id),
@@ -235,6 +406,136 @@ export class BattleSimulation {
     return elims;
   }
 
+  public getStrategicSnapshots(): Record<FactionId, FactionStrategicSnapshot> {
+    return {
+      rock: buildFactionStrategicSnapshot(this.coachRuntime.rock),
+      paper: buildFactionStrategicSnapshot(this.coachRuntime.paper),
+      scissors: buildFactionStrategicSnapshot(this.coachRuntime.scissors),
+    };
+  }
+
+  private emitStrategicEvent(
+    bucket: StrategicEvent[],
+    event: Omit<StrategicEvent, 'id' | 'time'>,
+  ): void {
+    this.stratEventCounter += 1;
+    const full: StrategicEvent = {
+      id: `${this.matchId}_st${this.stratEventCounter}`,
+      time: Number(this.clock.toFixed(2)),
+      ...event,
+    };
+    this.strategicEventsLog.push(full);
+    bucket.push(full);
+  }
+
+  /**
+   * Evaluates all three AI coaches simultaneously from the immutable current tick state.
+   * Passing the pre-update opposing doctrines keeps evaluation strictly order-independent
+   * and preserves exact 120-degree rotational symmetry.
+   */
+  public evaluateAllCoaches(
+    overtimeProgress: number,
+    outEvents: StrategicEvent[],
+  ): void {
+    const maxMatchSeconds = MAX_SIM_TICKS * SIM_FIXED_DT;
+    const timeSinceLastElim = Math.max(0, this.clock - this.lastElimTime);
+    const prevDoctrines: Record<FactionId, StrategicDoctrineId> = {
+      rock: this.coachRuntime.rock.doctrine,
+      paper: this.coachRuntime.paper.doctrine,
+      scissors: this.coachRuntime.scissors.doctrine,
+    };
+
+    for (const f of FACTION_LIST) {
+      const runtime = this.coachRuntime[f];
+      const predFaction = FACTIONS[f].predator;
+      const evalRes = evaluateCoachStrategy(
+        this.coaches[f],
+        runtime,
+        this.canonicalAthletes,
+        this.profileMap,
+        this.clock,
+        maxMatchSeconds,
+        this.overtimeActive,
+        overtimeProgress,
+        timeSinceLastElim,
+        this.seed,
+        this.tickCount,
+        this.standings,
+        prevDoctrines[predFaction],
+      );
+      this.latestWorldModels[f] = evalRes.model;
+      this.tactics[f] = runtime.formation;
+
+      // Sync assigned roles onto LiveAthleteState
+      for (const ath of this.canonicalAthletes) {
+        if (ath.alive && ath.faction === f) {
+          ath.tacticalRole = runtime.rolesByAthleteId.get(ath.id) ?? 'hunter';
+        }
+      }
+
+      if (evalRes.changedFormation && this.tickCount > 0) {
+        this.recentFormationWatch[f] = {
+          time: this.clock,
+          losses: 0,
+          counted: false,
+        };
+      }
+
+      if (evalRes.changedDoctrine && this.tickCount > 0) {
+        this.doctrineSwitches[f] += 1;
+        if (runtime.doctrine === 'betrayal') {
+          this.betrayalEnteredAt[f] = this.clock;
+          this.betrayalLosses[f] = 0;
+        }
+        if (evalRes.executionTriggered) {
+          this.emitStrategicEvent(outEvents, {
+            faction: f,
+            type: 'predator_eliminated',
+            fromDoctrine: evalRes.previousDoctrine,
+            toDoctrine: 'total_execution',
+            phase: runtime.phase,
+            detail: `${FACTIONS[FACTIONS[f].predator].name} eliminated; ${FACTIONS[f].name} shift from ${DOCTRINE_PROFILES[evalRes.previousDoctrine].label} to Total Execution.`,
+          });
+        } else if (evalRes.desperateTriggered) {
+          this.emitStrategicEvent(outEvents, {
+            faction: f,
+            type: 'desperate_survival',
+            fromDoctrine: evalRes.previousDoctrine,
+            toDoctrine: 'scattered_survival',
+            phase: runtime.phase,
+            detail: `${FACTIONS[FACTIONS[f].prey].name} gone; ${FACTIONS[f].name} disperse into Scattered Survival.`,
+          });
+        } else if (evalRes.betrayalTriggered) {
+          this.emitStrategicEvent(outEvents, {
+            faction: f,
+            type: 'betrayal_launch',
+            fromDoctrine: evalRes.previousDoctrine,
+            toDoctrine: 'betrayal',
+            phase: runtime.phase,
+            detail: `${FACTIONS[f].name} stage a Betrayal strike against ${FACTIONS[FACTIONS[f].prey].name} with ${evalRes.model.predCount} ${FACTIONS[predFaction].name} remaining.`,
+          });
+        } else {
+          this.emitStrategicEvent(outEvents, {
+            faction: f,
+            type: 'doctrine_change',
+            fromDoctrine: evalRes.previousDoctrine,
+            toDoctrine: runtime.doctrine,
+            phase: runtime.phase,
+            detail: `${FACTIONS[f].name} adjust doctrine from ${DOCTRINE_PROFILES[evalRes.previousDoctrine].label} to ${DOCTRINE_PROFILES[runtime.doctrine].label}.`,
+          });
+        }
+      } else if (evalRes.restraintTriggered && this.tickCount > 0) {
+        this.emitStrategicEvent(outEvents, {
+          faction: f,
+          type: 'prey_restraint',
+          toDoctrine: runtime.doctrine,
+          phase: runtime.phase,
+          detail: `${FACTIONS[f].name} hold fire on ${FACTIONS[FACTIONS[f].prey].name} (${evalRes.model.preyCount} left) to deal with ${evalRes.model.predCount} ${FACTIONS[predFaction].name}.`,
+        });
+      }
+    }
+  }
+
   /**
    * Advances the simulation by exactly one fixed 30Hz timestep (SIM_FIXED_DT).
    * Both live rendered gameplay (via accumulator) and headless simulation call this
@@ -244,6 +545,7 @@ export class BattleSimulation {
     if (this.finished) {
       return {
         newEliminations: [],
+        newStrategicEvents: [],
         finished: true,
         isDraw: this.isDraw,
         drawReason: this.drawReason,
@@ -256,12 +558,13 @@ export class BattleSimulation {
     this.clock = this.tickCount * SIM_FIXED_DT;
     this.crowdHype = Math.max(22, this.crowdHype - dt * 2.6);
 
-    // Overtime ring activation to force decisive engagements
-    if (this.clock >= OVERTIME_START_SEC) {
-      this.overtimeActive = true;
-      const otElapsed = this.clock - OVERTIME_START_SEC;
-      this.overtimeRadius = Math.max(1.2, 31 - otElapsed * 1.15);
-    }
+    // Contracting regular hexagonal overtime collapse
+    const otState = getOvertimeHexState(this.clock, OVERTIME_START_SEC);
+    this.overtimeActive = otState.active;
+    this.overtimeRadius = otState.circumradius;
+    const activeCircumradius = otState.active
+      ? otState.circumradius
+      : HEX_CIRCUMRADIUS;
 
     const preCounts = this.getAliveCounts();
     const aliveFactionsBefore = FACTION_LIST.filter((f) => preCounts[f] > 0);
@@ -269,11 +572,32 @@ export class BattleSimulation {
       this.finalizeOutcome(aliveFactionsBefore, aliveFactionsBefore, false);
       return {
         newEliminations: [],
+        newStrategicEvents: [],
         finished: true,
         isDraw: this.isDraw,
         drawReason: this.drawReason,
         winner: this.winner,
       };
+    }
+
+    const newStrategicEvents: StrategicEvent[] = [];
+
+    // 0. Strategic Coach Evaluation (periodic 2Hz or immediate after eliminations/phase shifts)
+    if (
+      this.needsCoachEval ||
+      this.tickCount === 1 ||
+      this.tickCount % COACH_EVAL_INTERVAL_TICKS === 0
+    ) {
+      this.evaluateAllCoaches(otState.progress, newStrategicEvents);
+      this.needsCoachEval = false;
+    }
+
+    // Track active doctrine duration ticks for telemetry
+    for (const f of FACTION_LIST) {
+      if (preCounts[f] > 0) {
+        const d = this.coachRuntime[f].doctrine;
+        this.doctrineTicks[f][d] += 1;
+      }
     }
 
     const onlyTwoLeft = aliveFactionsBefore.length === 2;
@@ -303,9 +627,7 @@ export class BattleSimulation {
       }
     }
 
-    // 1. Utility-based AI steering + movement phase
-    // Compute next positions from a read-only snapshot of positions/velocities so
-    // athlete iteration order cannot affect another athlete's steering on the same tick.
+    // 1. Utility-based AI steering + movement phase (Doctrine + Tactical Role + Autonomy)
     const posSnapshot = new Map<
       string,
       { x: number; z: number; vx: number; vz: number }
@@ -324,10 +646,19 @@ export class BattleSimulation {
       if (a.hitFlash > 0) a.hitFlash = Math.max(0, a.hitFlash - dt * 2.5);
 
       const profile = this.profileMap.get(a.id)!;
-      const tactic = TACTIC_PROFILES[this.tactics[a.faction]];
+      const runtime = this.coachRuntime[a.faction];
+      const coach = this.coaches[a.faction];
+      const doctrine = runtime.doctrine;
+      const role: AthleteTacticalRole =
+        runtime.rolesByAthleteId.get(a.id) ?? 'hunter';
+      a.tacticalRole = role;
+
+      const tactic = TACTIC_PROFILES[runtime.formation];
       const preyFaction = FACTIONS[a.faction].prey;
       const predFaction = FACTIONS[a.faction].predator;
       const selfSnap = posSnapshot.get(a.id)!;
+      const predCount = preCounts[predFaction];
+      const preyCount = preCounts[preyFaction];
 
       let nearestPrey: LiveAthleteState | null = null;
       let nearestPreyDistSq = Infinity;
@@ -395,6 +726,42 @@ export class BattleSimulation {
       const nearestPreyDist = Math.sqrt(nearestPreyDistSq);
       const nearestPredDist = Math.sqrt(nearestPredDistSq);
 
+      // Escape tracking for coach learning telemetry
+      if (nearestPred !== null && nearestPredDist < 4.6) {
+        this.athleteInDanger.add(a.id);
+      } else if (
+        this.athleteInDanger.has(a.id) &&
+        (nearestPred === null || nearestPredDist > 9.5)
+      ) {
+        this.athleteInDanger.delete(a.id);
+        this.successfulEscapes[a.faction] += 1;
+      }
+
+      // Bait engagement tracking: when a predator actively chases our bait runner
+      if (
+        role === 'bait_runner' &&
+        nearestPred !== null &&
+        nearestPredDist <= 11.5 &&
+        preyCount > 0
+      ) {
+        const predSnap = posSnapshot.get(nearestPred.id)!;
+        const pSpd = Math.hypot(predSnap.vx, predSnap.vz);
+        if (pSpd > 0.6) {
+          const toBaitX = selfSnap.x - predSnap.x;
+          const toBaitZ = selfSnap.z - predSnap.z;
+          const d = Math.hypot(toBaitX, toBaitZ) || 1;
+          const align =
+            (predSnap.vx * toBaitX + predSnap.vz * toBaitZ) / (pSpd * d);
+          if (align > 0.25) {
+            this.baitedPredators.set(nearestPred.id, {
+              baitFaction: a.faction,
+              baitRunnerName: a.name,
+              time: this.clock,
+            });
+          }
+        }
+      }
+
       const attrAgg = profile.attributes.aggression / 100;
       const attrTac = profile.attributes.tactics / 100;
       const attrClutch = profile.attributes.clutch / 100;
@@ -406,11 +773,96 @@ export class BattleSimulation {
           ? 1 + (tactic.earlyAggression - 1) * (1 - this.clock / 12)
           : 1.0;
 
-      // Strategic 3-way macro awareness: hesitate finishing last 1-2 prey if predator is strong
-      const prematureWipePenalty =
-        !onlyTwoLeft && preCounts[preyFaction] <= 2 && preCounts[predFaction] >= 5
-          ? 0.55 + (1 - attrTac) * 0.35
-          : 1.0;
+      // Dynamic Prey Preservation Restraint (smooth, non-binary; athletes retain autonomy)
+      let doctrineRestraintScale = 0;
+      if (predCount > 0 && preyCount > 0) {
+        switch (doctrine) {
+          case 'protected_prey':
+            doctrineRestraintScale = 1.0;
+            break;
+          case 'living_shield':
+            doctrineRestraintScale = 0.88;
+            break;
+          case 'let_them_fight':
+            doctrineRestraintScale = 0.84;
+            break;
+          case 'bait':
+            doctrineRestraintScale = 0.68;
+            break;
+          case 'sandwich':
+            doctrineRestraintScale = 0.56;
+            break;
+          case 'betrayal':
+            doctrineRestraintScale = 0.32;
+            break;
+          default:
+            doctrineRestraintScale = 0;
+        }
+      }
+
+      let restraint =
+        predCount > 0 && preyCount > 0
+          ? runtime.preyPreservation *
+            doctrineRestraintScale *
+            clamp(
+              0.74 +
+                attrTac * 0.24 +
+                (coach.personality.discipline / 100) * 0.16 -
+                attrAgg * 0.2,
+              0.35,
+              1.12,
+            )
+          : 0;
+
+      // Individual autonomy overrides: escape danger or exploit high-value safe openings
+      const escapingThroughPrey =
+        nearestPredDist < 6.4 && nearestPreyDist < 3.4;
+      const safeOpportunisticStrike =
+        preyCount >= 3 &&
+        nearestPreyDist < 2.8 &&
+        nearestPredDist > 12.0 &&
+        attrAgg > 0.78 &&
+        doctrine !== 'protected_prey';
+
+      if (escapingThroughPrey) {
+        restraint *= 0.25;
+      } else if (safeOpportunisticStrike) {
+        restraint *= 0.35;
+      } else if (runtime.urgency > 0.5 && !(preyCount === 1 && predCount >= 3)) {
+        restraint *= clamp(1 - (runtime.urgency - 0.45) * 0.65, 0.28, 1);
+      }
+      restraint = clamp(restraint, 0, 1);
+      a.strategicRestraint = Number(restraint.toFixed(2));
+
+      // Role & doctrine modifiers on hunt / evade / flank utilities
+      let roleHuntBoost = 1.0;
+      let roleEvadeBoost = 1.0;
+      let roleFlankBoost = 1.0;
+      if (role === 'endgame_finisher') {
+        roleHuntBoost = 1.38;
+      } else if (role === 'escape_runner') {
+        roleEvadeBoost = 1.32;
+        roleHuntBoost = 0.65;
+      } else if (role === 'bait_runner') {
+        roleEvadeBoost = 1.15;
+        roleHuntBoost = 0.55;
+      } else if (role === 'flanker') {
+        roleFlankBoost = 1.32;
+      } else if (role === 'formation_anchor') {
+        roleEvadeBoost = 1.12;
+        roleHuntBoost = 0.8;
+      } else if (role === 'pressure_runner') {
+        roleFlankBoost = 1.2;
+        roleHuntBoost = 0.92;
+      } else if (role === 'interceptor') {
+        roleHuntBoost = 1.15;
+        roleFlankBoost = 1.15;
+      }
+
+      const huntScale =
+        doctrine === 'total_execution'
+          ? 1.45
+          : Math.max(0.06, 1 - restraint * 0.92);
 
       const huntUtility =
         nearestPrey !== null
@@ -418,35 +870,55 @@ export class BattleSimulation {
               tactic.huntWeight *
               earlyFactor *
               (0.7 + attrAgg * 0.65) *
-              prematureWipePenalty +
-            (dominantDuelist === a.faction ? 3.5 : 0)
+              roleHuntBoost *
+              huntScale +
+            (dominantDuelist === a.faction ? 3.8 : 0)
           : 0;
 
+      // Self-preservation autonomy override when a predator is dangerously close
+      const immediateDangerOverride = nearestPred !== null && nearestPredDist < 5.6;
       const evadeUtility =
         nearestPred !== null
           ? (18.5 / (nearestPredDist + 1.8)) *
             tactic.evadeWeight *
-            (1.15 - attrAgg * 0.25)
+            roleEvadeBoost *
+            (1.15 - attrAgg * 0.25) *
+            (immediateDangerOverride ? 1.45 : 1.0)
           : 0;
 
       const flankUtility =
-        nearestPrey !== null && nearestPreyDist > 5.5 && nearestPreyDist < 22
-          ? 1.45 * tactic.flankWeight * attrTac * prematureWipePenalty
+        nearestPrey !== null && nearestPreyDist > 5.2 && nearestPreyDist < 24
+          ? 1.45 *
+            tactic.flankWeight *
+            roleFlankBoost *
+            attrTac *
+            Math.max(0.15, 1 - restraint * 0.72)
           : 0;
 
       const regroupUtility =
         nearbyAllies < 2 && preCounts[a.faction] >= 4 && nearestPredDist < 14
-          ? 1.6 * tactic.cohesionWeight
+          ? 1.6 *
+            tactic.cohesionWeight *
+            (doctrine === 'scattered_survival' ? 0.1 : 1.0)
           : 0;
 
       let aiState: AthleteAIState = 'HUNT';
-      if (outnumbered && (this.overtimeActive || nearestPreyDist < 7)) {
+      if (immediateDangerOverride) {
+        aiState = 'EVADE';
+      } else if (doctrine === 'scattered_survival') {
+        aiState = 'EVADE';
+      } else if (
+        doctrine === 'total_execution' &&
+        nearestPrey !== null
+      ) {
+        aiState = role === 'flanker' && nearestPreyDist > 7 ? 'FLANK' : 'HUNT';
+      } else if (outnumbered && (this.overtimeActive || nearestPreyDist < 7) && restraint < 0.5) {
         aiState = 'CLUTCH_DUEL';
-      } else if (evadeUtility > huntUtility * 1.12 && nearestPredDist < 11.5) {
+      } else if (evadeUtility > huntUtility * 1.08 && nearestPredDist < 12.2) {
         aiState = 'EVADE';
       } else if (regroupUtility > huntUtility && regroupUtility > evadeUtility) {
         aiState = 'REGROUP';
-      } else if (flankUtility > huntUtility * 0.9 && nearestPreyDist > 7) {
+      } else if (flankUtility > huntUtility * 0.88 && nearestPreyDist > 6.5) {
         aiState = 'FLANK';
       } else {
         aiState = 'HUNT';
@@ -457,9 +929,13 @@ export class BattleSimulation {
       let steerX = 0;
       let steerZ = 0;
 
+      // --- A. Direct Pursuit / Flanking (scaled by Strategic Restraint) ---
       if (nearestPrey) {
         const preySnap = posSnapshot.get(nearestPrey.id)!;
-        const leadTime = Math.min(0.65, nearestPreyDist * 0.045) * attrTac;
+        const leadMult =
+          role === 'interceptor' || doctrine === 'total_execution' ? 1.38 : 1.0;
+        const leadTime =
+          Math.min(0.85, nearestPreyDist * 0.048 * leadMult) * attrTac;
         const tx = preySnap.x + preySnap.vx * leadTime;
         const tz = preySnap.z + preySnap.vz * leadTime;
         const dx = tx - selfSnap.x;
@@ -468,85 +944,241 @@ export class BattleSimulation {
         const hx = dx / len;
         const hz = dz / len;
 
+        const directEngageScale =
+          doctrine === 'total_execution'
+            ? 1.55
+            : Math.max(0.05, 1 - restraint * 0.94);
+
         if (aiState === 'FLANK') {
-          const side = (a.number % 2 === 0 ? 1 : -1) * 0.54;
-          steerX += (hx - hz * side) * (1.2 + huntUtility * 0.25);
-          steerZ += (hz + hx * side) * (1.2 + huntUtility * 0.25);
+          const side = (a.number % 2 === 0 ? 1 : -1) * 0.56;
+          steerX += (hx - hz * side) * (1.2 + huntUtility * 0.24) * directEngageScale;
+          steerZ += (hz + hx * side) * (1.2 + huntUtility * 0.24) * directEngageScale;
         } else {
-          const huntMult = aiState === 'EVADE' ? 0.35 : 1.35 + huntUtility * 0.3;
+          const huntMult =
+            aiState === 'EVADE'
+              ? 0.25 * directEngageScale
+              : (1.32 + huntUtility * 0.28) * directEngageScale;
           steerX += hx * huntMult;
           steerZ += hz * huntMult;
         }
+
+        // Active Prey Preservation Standoff: hold fire & avoid accidental kills on critical protected prey
+        if (
+          restraint >= 0.45 &&
+          (preyCount <= 4 || doctrine === 'protected_prey') &&
+          !escapingThroughPrey &&
+          nearestPreyDist < 5.0
+        ) {
+          const push = ((5.0 - nearestPreyDist) / 5.0) * restraint * 2.15;
+          steerX -= hx * push;
+          steerZ -= hz * push;
+        }
       }
 
+      // --- B. Indirect Warfare & Role-Specific Tactical Vectors ---
+      const predCentroid = centroids[predFaction];
+      const preyCentroid = centroids[preyFaction];
+
+      if (doctrine === 'sandwich' && preyCount > 0 && predCount > 0 && nearestPrey) {
+        // Herd prey directly toward predator centroid by positioning behind prey relative to predators
+        const preySnap = posSnapshot.get(nearestPrey.id)!;
+        const ax = preySnap.x - predCentroid.x;
+        const az = preySnap.z - predCentroid.z;
+        const aLen = Math.hypot(ax, az) || 1;
+        const herdStandOff = role === 'pressure_runner' ? 4.2 : 5.4;
+        const target = closestPointInHexagon(
+          preySnap.x + (ax / aLen) * herdStandOff,
+          preySnap.z + (az / aLen) * herdStandOff,
+          activeCircumradius,
+          HEX_BOUNDARY_MARGIN + 1.0,
+        );
+        const dx = target.x - selfSnap.x;
+        const dz = target.z - selfSnap.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const w = role === 'pressure_runner' ? 1.55 : 1.05;
+        steerX += (dx / d) * w;
+        steerZ += (dz / d) * w;
+      } else if (doctrine === 'living_shield' && preyCount > 0 && predCount > 0) {
+        // Keep prey positioned cleanly between own squad and predators
+        const ax = preyCentroid.x - predCentroid.x;
+        const az = preyCentroid.z - predCentroid.z;
+        const aLen = Math.hypot(ax, az) || 1;
+        const shelterDist = role === 'formation_anchor' ? 7.6 : 9.0;
+        const target = closestPointInHexagon(
+          preyCentroid.x + (ax / aLen) * shelterDist,
+          preyCentroid.z + (az / aLen) * shelterDist,
+          activeCircumradius,
+          HEX_BOUNDARY_MARGIN + 1.2,
+        );
+        const dx = target.x - selfSnap.x;
+        const dz = target.z - selfSnap.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const w = role === 'formation_anchor' ? 1.55 : 1.15;
+        steerX += (dx / d) * w;
+        steerZ += (dz / d) * w;
+      } else if (doctrine === 'bait' && preyCount > 0 && predCount > 0) {
+        if (role === 'bait_runner' && nearestPred) {
+          const predSnap = posSnapshot.get(nearestPred.id)!;
+          if (nearestPredDist > 10.5) {
+            // Approach predator at slight lateral arc to provoke pursuit
+            const dx = predSnap.x - selfSnap.x;
+            const dz = predSnap.z - selfSnap.z;
+            const d = Math.hypot(dx, dz) || 1;
+            const side = a.number % 2 === 0 ? 0.35 : -0.35;
+            steerX += ((dx / d) - (dz / d) * side) * 1.45;
+            steerZ += ((dz / d) + (dx / d) * side) * 1.45;
+          } else {
+            // Lure chasing predator right across the prey faction's intercept zone
+            const dx = preyCentroid.x - selfSnap.x;
+            const dz = preyCentroid.z - selfSnap.z;
+            const d = Math.hypot(dx, dz) || 1;
+            const arc = a.number % 2 === 0 ? 0.28 : -0.28;
+            steerX += ((dx / d) - (dz / d) * arc) * 1.85;
+            steerZ += ((dz / d) + (dx / d) * arc) * 1.85;
+          }
+        } else {
+          // Non-bait allies hold defensive posture behind prey
+          const ax = preyCentroid.x - predCentroid.x;
+          const az = preyCentroid.z - predCentroid.z;
+          const aLen = Math.hypot(ax, az) || 1;
+          const target = closestPointInHexagon(
+            preyCentroid.x + (ax / aLen) * 8.4,
+            preyCentroid.z + (az / aLen) * 8.4,
+            activeCircumradius,
+            HEX_BOUNDARY_MARGIN + 1.2,
+          );
+          const dx = target.x - selfSnap.x;
+          const dz = target.z - selfSnap.z;
+          const d = Math.hypot(dx, dz) || 1;
+          steerX += (dx / d) * 1.15;
+          steerZ += (dz / d) * 1.15;
+        }
+      } else if (doctrine === 'protected_prey' && preyCount > 0 && predCount > 0) {
+        // Maintain safe tactical standoff from prey while monitoring predators
+        const ax = preyCentroid.x - predCentroid.x;
+        const az = preyCentroid.z - predCentroid.z;
+        const aLen = Math.hypot(ax, az) || 1;
+        const target = closestPointInHexagon(
+          preyCentroid.x + (ax / aLen) * 9.2,
+          preyCentroid.z + (az / aLen) * 9.2,
+          activeCircumradius,
+          HEX_BOUNDARY_MARGIN + 1.4,
+        );
+        const dx = target.x - selfSnap.x;
+        const dz = target.z - selfSnap.z;
+        const d = Math.hypot(dx, dz) || 1;
+        steerX += (dx / d) * 1.35;
+        steerZ += (dz / d) * 1.35;
+      } else if (doctrine === 'let_them_fight' && predCount > 0) {
+        // Withdraw from opponent clash zone and conserve stamina
+        const midX =
+          preyCount > 0
+            ? (predCentroid.x + preyCentroid.x) * 0.5
+            : predCentroid.x;
+        const midZ =
+          preyCount > 0
+            ? (predCentroid.z + preyCentroid.z) * 0.5
+            : predCentroid.z;
+        const dx = selfSnap.x - midX;
+        const dz = selfSnap.z - midZ;
+        const d = Math.hypot(dx, dz) || 1;
+        steerX += (dx / d) * 1.35;
+        steerZ += (dz / d) * 1.35;
+      } else if (doctrine === 'betrayal' && preyCount > 0 && nearestPrey) {
+        // Stage enveloping ambush around prey just before final predator falls
+        const preySnap = posSnapshot.get(nearestPrey.id)!;
+        const dx = preySnap.x - selfSnap.x;
+        const dz = preySnap.z - selfSnap.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const stageRadius = predCount <= 1 ? 2.6 : 4.8;
+        const side = (a.number % 2 === 0 ? 1 : -1) * 0.58;
+        if (d > stageRadius) {
+          steerX += ((dx / d) - (dz / d) * side * 0.5) * 1.35;
+          steerZ += ((dz / d) + (dx / d) * side * 0.5) * 1.35;
+        } else {
+          // Orbit/pinch prey escape lane ready for instant execution
+          steerX += (-(dz / d) * side) * 1.2;
+          steerZ += ((dx / d) * side) * 1.2;
+        }
+      }
+
+      // --- C. Predator Evasion (always respected; amplified under immediate threat & scattered_survival) ---
       const evadeLen = Math.hypot(evadeX, evadeZ);
       if (evadeLen > 0.001) {
-        const evadeMult =
-          aiState === 'EVADE'
-            ? 2.25
-            : aiState === 'CLUTCH_DUEL'
-              ? 1.15
-              : 1.25 * tactic.evadeWeight;
+        const evadeMult = immediateDangerOverride
+          ? 2.75
+          : doctrine === 'scattered_survival'
+            ? 2.6
+            : aiState === 'EVADE'
+              ? 2.25
+              : aiState === 'CLUTCH_DUEL'
+                ? 1.15
+                : 1.25 * tactic.evadeWeight;
         steerX += (evadeX / evadeLen) * evadeMult;
         steerZ += (evadeZ / evadeLen) * evadeMult;
       }
 
-      if (aiState === 'REGROUP' && centroids[a.faction].count > 1) {
-        const cx = centroids[a.faction].x - selfSnap.x;
-        const cz = centroids[a.faction].z - selfSnap.z;
-        const cLen = Math.hypot(cx, cz) || 1;
-        steerX += (cx / cLen) * 1.1;
-        steerZ += (cz / cLen) * 1.1;
-      } else if (nearbyAllies > 0 && tactic.cohesionWeight > 1.0) {
-        const aLen = Math.hypot(allyX, allyZ) || 1;
-        steerX += (allyX / aLen) * 0.35 * (tactic.cohesionWeight - 0.8);
-        steerZ += (allyZ / aLen) * 0.35 * (tactic.cohesionWeight - 0.8);
-      }
-
-      steerX += sepX * 1.45;
-      steerZ += sepZ * 1.45;
-
-      // Soft arena wall avoidance
-      const margin = 4.2;
-      if (selfSnap.x < -ARENA_HALF_W + margin) {
-        steerX += ((-ARENA_HALF_W + margin - selfSnap.x) / margin) * 2.6;
-      } else if (selfSnap.x > ARENA_HALF_W - margin) {
-        steerX -= ((selfSnap.x - (ARENA_HALF_W - margin)) / margin) * 2.6;
-      }
-      if (selfSnap.z < -ARENA_HALF_D + margin) {
-        steerZ += ((-ARENA_HALF_D + margin - selfSnap.z) / margin) * 2.6;
-      } else if (selfSnap.z > ARENA_HALF_D - margin) {
-        steerZ -= ((selfSnap.z - (ARENA_HALF_D - margin)) / margin) * 2.6;
-      }
-
-      // Overtime ring inward pull
-      if (this.overtimeActive) {
-        const distCenter = Math.hypot(selfSnap.x, selfSnap.z);
-        if (distCenter > this.overtimeRadius - 2.2) {
-          const pull = (distCenter - (this.overtimeRadius - 2.2)) * 1.35;
-          steerX -= (selfSnap.x / (distCenter || 1)) * pull;
-          steerZ -= (selfSnap.z / (distCenter || 1)) * pull;
+      // --- D. Cohesion vs Dispersion ---
+      if (doctrine !== 'scattered_survival') {
+        if (aiState === 'REGROUP' && centroids[a.faction].count > 1) {
+          const cx = centroids[a.faction].x - selfSnap.x;
+          const cz = centroids[a.faction].z - selfSnap.z;
+          const cLen = Math.hypot(cx, cz) || 1;
+          steerX += (cx / cLen) * 1.1;
+          steerZ += (cz / cLen) * 1.1;
+        } else if (nearbyAllies > 0 && tactic.cohesionWeight > 1.0) {
+          const aLen = Math.hypot(allyX, allyZ) || 1;
+          steerX += (allyX / aLen) * 0.35 * (tactic.cohesionWeight - 0.8);
+          steerZ += (allyZ / aLen) * 0.35 * (tactic.cohesionWeight - 0.8);
         }
       }
 
-      // Deterministic organic juke phase keyed by match seed + athlete ID
+      const sepWeight = doctrine === 'scattered_survival' ? 2.65 : 1.45;
+      steerX += sepX * sepWeight;
+      steerZ += sepZ * sepWeight;
+
+      // Smooth hexagonal boundary & contracting overtime avoidance (corner-safe across all 6 edges)
+      const wallAvoid = computeHexBoundaryAvoidance(
+        selfSnap.x,
+        selfSnap.z,
+        activeCircumradius,
+        HEX_AVOIDANCE_MARGIN,
+        this.overtimeActive ? 3.2 : 2.6,
+      );
+      steerX += wallAvoid.x;
+      steerZ += wallAvoid.z;
+
+      // Rotation-invariant organic juke applied in the athlete's own facing frame
+      const slotIdx = this.athleteSlotIndex.get(a.id) ?? 0;
       const jukePhase =
-        hashToUnitFloat(this.seed, 'juke_phase', a.id) * Math.PI * 2;
-      steerX += Math.sin(this.clock * 2.3 + jukePhase) * 0.16;
-      steerZ += Math.cos(this.clock * 1.9 + jukePhase * 1.3) * 0.16;
+        hashToUnitFloat(this.seed, 'juke_slot_phase', slotIdx) * Math.PI * 2;
+      const fwdJuke = Math.sin(this.clock * 2.3 + jukePhase) * 0.14;
+      const latJuke = Math.cos(this.clock * 1.9 + jukePhase * 1.3) * 0.14;
+      const sinF = Math.sin(a.facing);
+      const cosF = Math.cos(a.facing);
+      steerX += sinF * fwdJuke + cosF * latJuke;
+      steerZ += cosF * fwdJuke - sinF * latJuke;
 
       // Normalize desired velocity (consistent +Z-forward convention: sin(facing)=X, cos(facing)=Z)
       const steerMag = Math.hypot(steerX, steerZ);
-      const dirX = steerMag > 0.001 ? steerX / steerMag : Math.sin(a.facing);
-      const dirZ = steerMag > 0.001 ? steerZ / steerMag : Math.cos(a.facing);
+      const dirX = steerMag > 0.001 ? steerX / steerMag : sinF;
+      const dirZ = steerMag > 0.001 ? steerZ / steerMag : cosF;
+
+      const sprintThreshold =
+        doctrine === 'let_them_fight' && !immediateDangerOverride
+          ? 68
+          : tactic.sprintThreshold * 0.5;
 
       const wantsSprint =
-        (aiState === 'EVADE' && nearestPredDist < 8.5) ||
-        (aiState === 'HUNT' && nearestPreyDist < 9.5) ||
+        immediateDangerOverride ||
+        (aiState === 'EVADE' && nearestPredDist < 8.8) ||
+        (role === 'bait_runner' && nearestPredDist < 10.5) ||
+        (aiState === 'HUNT' && nearestPreyDist < 9.5 && restraint < 0.45) ||
         aiState === 'CLUTCH_DUEL' ||
+        doctrine === 'total_execution' ||
         dominantDuelist === a.faction;
 
-      if (wantsSprint && a.stamina > tactic.sprintThreshold * 0.5) {
+      if (wantsSprint && a.stamina > sprintThreshold) {
         a.sprinting = true;
         const drain = (24 - profile.attributes.stamina * 0.12) * dt;
         a.stamina = Math.max(0, a.stamina - drain);
@@ -560,7 +1192,12 @@ export class BattleSimulation {
       const sprintBonus = a.sprinting ? 1.24 : 1.0;
       const clutchBonus =
         outnumbered || this.overtimeActive ? 1 + attrClutch * 0.08 : 1.0;
-      const pursuitLockBonus = dominantDuelist === a.faction ? 1.28 : 1.0;
+      const pursuitLockBonus =
+        dominantDuelist === a.faction
+          ? 1.28
+          : doctrine === 'total_execution'
+            ? 1.1
+            : 1.0;
       const targetSpeed = baseSpeed * sprintBonus * clutchBonus * pursuitLockBonus;
 
       const accel = 5.5 + (profile.attributes.agility / 100) * 7.5;
@@ -571,30 +1208,24 @@ export class BattleSimulation {
       a.x += a.vx * dt;
       a.z += a.vz * dt;
 
-      // Hard pitch clamp
-      const boundX = ARENA_HALF_W - 0.9;
-      const boundZ = ARENA_HALF_D - 0.9;
-      if (a.x < -boundX) {
-        a.x = -boundX;
-        a.vx = Math.abs(a.vx) * 0.4;
-      } else if (a.x > boundX) {
-        a.x = boundX;
-        a.vx = -Math.abs(a.vx) * 0.4;
-      }
-      if (a.z < -boundZ) {
-        a.z = -boundZ;
-        a.vz = Math.abs(a.vz) * 0.4;
-      } else if (a.z > boundZ) {
-        a.z = boundZ;
-        a.vz = -Math.abs(a.vz) * 0.4;
-      }
-
-      if (this.overtimeActive) {
-        const dCenter = Math.hypot(a.x, a.z);
-        if (dCenter > this.overtimeRadius) {
-          const clampScale = this.overtimeRadius / dCenter;
-          a.x *= clampScale;
-          a.z *= clampScale;
+      // Exact hexagonal pitch & overtime boundary clamping with normal reflection
+      const clampMargin = this.overtimeActive
+        ? Math.min(HEX_BOUNDARY_MARGIN, activeCircumradius * 0.2)
+        : HEX_BOUNDARY_MARGIN;
+      const clamped = closestPointInHexagon(
+        a.x,
+        a.z,
+        activeCircumradius,
+        clampMargin,
+      );
+      if (clamped.clamped) {
+        a.x = clamped.x;
+        a.z = clamped.z;
+        const vn =
+          a.vx * clamped.outwardNormalX + a.vz * clamped.outwardNormalZ;
+        if (vn > 0) {
+          a.vx -= 1.4 * vn * clamped.outwardNormalX;
+          a.vz -= 1.4 * vn * clamped.outwardNormalZ;
         }
       }
 
@@ -609,8 +1240,16 @@ export class BattleSimulation {
       }
     }
 
-    // 2. TWO-STAGE SIMULTANEOUS COLLISION RESOLUTION
-    const newEliminations = this.resolveCollisionsTwoStage(preCounts);
+    // 2. TWO-STAGE SIMULTANEOUS COLLISION RESOLUTION (cyclic RPS unchanged)
+    const newEliminations = this.resolveCollisionsTwoStage(
+      preCounts,
+      newStrategicEvents,
+    );
+
+    if (newEliminations.length > 0) {
+      this.lastElimTime = this.clock;
+      this.needsCoachEval = true;
+    }
 
     // 3. Evaluate Victory, Simultaneous Wipeout, Complete Arena Wipeout, or Stalemate Cap
     const postCounts = this.getAliveCounts();
@@ -620,10 +1259,20 @@ export class BattleSimulation {
 
     if (survivingFactions.length <= 1 || hitTimeLimit) {
       this.finalizeOutcome(survivingFactions, aliveFactionsBefore, hitTimeLimit);
+    } else if (
+      this.factionEliminationBatches.length > 0 &&
+      this.factionEliminationBatches[this.factionEliminationBatches.length - 1].tick ===
+        this.tickCount
+    ) {
+      // Immediate coach re-evaluation on the exact tick a faction is wiped out
+      // so Total Execution / Scattered Survival activate immediately!
+      this.evaluateAllCoaches(otState.progress, newStrategicEvents);
+      this.needsCoachEval = false;
     }
 
     return {
       newEliminations,
+      newStrategicEvents,
       finished: this.finished,
       isDraw: this.isDraw,
       drawReason: this.drawReason,
@@ -642,6 +1291,7 @@ export class BattleSimulation {
    */
   public resolveCollisionsTwoStage(
     preCounts: Record<FactionId, number> = this.getAliveCounts(),
+    strategicEventBucket: StrategicEvent[] = [],
   ): EliminationEvent[] {
     const elimRadiusSq = ELIM_RADIUS * ELIM_RADIUS;
 
@@ -715,7 +1365,7 @@ export class BattleSimulation {
       return a.victim.id.localeCompare(b.victim.id);
     });
 
-    // Apply all eliminations together
+    // Apply all eliminations together + update strategic loss/bait telemetry
     for (const { attacker, victim } of resolved) {
       victim.alive = false;
       victim.eliminatedAt = this.clock;
@@ -730,6 +1380,51 @@ export class BattleSimulation {
         preCounts[attacker.faction] <= 3 || this.overtimeActive;
       if (wasClutch) {
         attacker.clutchElims += 1;
+      }
+
+      // Track losses suffered under victim's active doctrine
+      const victimDoctrine = this.coachRuntime[victim.faction].doctrine;
+      this.doctrineLosses[victim.faction][victimDoctrine] += 1;
+      this.athleteInDanger.delete(victim.id);
+
+      // Failed formation change watch
+      const watch = this.recentFormationWatch[victim.faction];
+      if (watch && !watch.counted && this.clock - watch.time <= 5.0) {
+        watch.losses += 1;
+        if (watch.losses >= 2) {
+          watch.counted = true;
+          this.failedFormationChanges[victim.faction] += 1;
+        }
+      }
+
+      // Betrayal losses tracking
+      if (victimDoctrine === 'betrayal') {
+        this.betrayalLosses[victim.faction] += 1;
+        if (this.betrayalLosses[victim.faction] === 3) {
+          this.betrayalTimingScore[victim.faction] = clamp(
+            this.betrayalTimingScore[victim.faction] - 0.65,
+            -1,
+            1,
+          );
+        }
+      }
+
+      // Check if this eliminated athlete was a baited predator lured into its natural predator
+      const baitMark = this.baitedPredators.get(victim.id);
+      if (
+        baitMark &&
+        this.clock - baitMark.time <= 4.5 &&
+        FACTIONS[baitMark.baitFaction].prey === attacker.faction
+      ) {
+        this.baitedPredators.delete(victim.id);
+        this.successfulBaits[baitMark.baitFaction] += 1;
+        this.emitStrategicEvent(strategicEventBucket, {
+          faction: baitMark.baitFaction,
+          type: 'bait_success',
+          athleteName: baitMark.baitRunnerName,
+          toDoctrine: this.coachRuntime[baitMark.baitFaction].doctrine,
+          detail: `${baitMark.baitRunnerName} lured ${victim.name} (${FACTIONS[victim.faction].name}) directly into ${attacker.name} (${FACTIONS[attacker.faction].name})!`,
+        });
       }
     }
 
@@ -749,6 +1444,53 @@ export class BattleSimulation {
         tick: this.tickCount,
         factions: wipedThisTick,
       });
+
+      for (const wipedFaction of wipedThisTick) {
+        // Who had wipedFaction as their PREY? -> orphan = FACTIONS[wipedFaction].predator
+        // Who had wipedFaction as their PREDATOR? -> beneficiary = FACTIONS[wipedFaction].prey
+        const orphan = FACTIONS[wipedFaction].predator;
+        const beneficiary = FACTIONS[wipedFaction].prey;
+
+        // Check Premature Prey Wipeout: orphan eliminated its own prey while >= 2 predators still survive
+        if (postCounts[orphan] > 0 && postCounts[beneficiary] >= 2) {
+          this.prematurePreyWipeouts.add(orphan);
+          if (this.betrayalEnteredAt[orphan] !== undefined) {
+            this.betrayalTimingScore[orphan] = clamp(
+              this.betrayalTimingScore[orphan] - 0.8,
+              -1,
+              1,
+            );
+          }
+          this.emitStrategicEvent(strategicEventBucket, {
+            faction: orphan,
+            type: 'premature_prey_wipe',
+            toDoctrine: this.coachRuntime[orphan].doctrine,
+            detail: `${FACTIONS[orphan].name} eliminated the last ${FACTIONS[wipedFaction].name} while ${postCounts[beneficiary]} ${FACTIONS[beneficiary].name} still remain!`,
+          });
+        }
+
+        // Check Facilitated Predator Wipeout & well-timed Betrayal
+        if (postCounts[beneficiary] > 0) {
+          const indirectTicks =
+            this.doctrineTicks[beneficiary].sandwich +
+            this.doctrineTicks[beneficiary].living_shield +
+            this.doctrineTicks[beneficiary].bait +
+            this.doctrineTicks[beneficiary].protected_prey +
+            this.doctrineTicks[beneficiary].let_them_fight +
+            this.doctrineTicks[beneficiary].betrayal;
+          if (indirectTicks >= 20) {
+            this.predatorWipeFacilitated.add(beneficiary);
+          }
+          const bTime = this.betrayalEnteredAt[beneficiary];
+          if (bTime !== undefined && this.clock - bTime <= 9.0) {
+            this.betrayalTimingScore[beneficiary] = clamp(
+              this.betrayalTimingScore[beneficiary] + 0.8,
+              -1,
+              1,
+            );
+          }
+        }
+      }
     }
 
     // Emit elimination events with accurate post-tick remaining counts
@@ -787,12 +1529,6 @@ export class BattleSimulation {
   /**
    * Deterministic, faction-neutral attacker comparator when multiple attackers
    * eliminate the same victim on the same collision tick.
-   * Returns < 0 if `a` wins credit over `b`.
-   *
-   * Tie-breaking hierarchy (zero dependence on array order or faction name):
-   * 1. Closest distance (smallest distSq)
-   * 2. Fastest closing speed toward the victim
-   * 3. Deterministic seeded hash of (seed, tick, attacker.id, victim.id)
    */
   private compareAttackers(
     a: CollisionCandidate,
@@ -837,24 +1573,69 @@ export class BattleSimulation {
       this.winner = survivingFactions[0];
       this.tiedFactions = [];
     } else if (survivingFactions.length === 0) {
-      // Complete arena wipeout: explicit draw among all factions alive entering the final tick
       this.isDraw = true;
       this.drawReason = 'arena_wipeout';
       this.winner = null;
       this.tiedFactions = [...aliveBeforeTick];
     } else if (hitTimeLimit) {
-      // Overtime stalemate cap: explicit draw among all remaining factions
       this.isDraw = true;
       this.drawReason = 'time_limit';
       this.winner = null;
       this.tiedFactions = [...survivingFactions];
     } else {
-      // Explicit defensive guard: never fabricate a winning faction
       this.isDraw = true;
       this.drawReason = 'arena_wipeout';
       this.winner = null;
       this.tiedFactions = [...aliveBeforeTick];
     }
+  }
+
+  public buildStrategicTelemetry(): MatchStrategicTelemetry {
+    const primaryDoctrine: Record<FactionId, StrategicDoctrineId> = {
+      rock: this.openingDoctrines.rock,
+      paper: this.openingDoctrines.paper,
+      scissors: this.openingDoctrines.scissors,
+    };
+
+    for (const f of FACTION_LIST) {
+      let bestDoc = this.openingDoctrines[f];
+      let bestTicks = -1;
+      for (const d of DOCTRINE_LIST) {
+        const ticks = this.doctrineTicks[f][d];
+        if (ticks > bestTicks) {
+          bestTicks = ticks;
+          bestDoc = d;
+        }
+      }
+      primaryDoctrine[f] = bestDoc;
+    }
+
+    return {
+      primaryDoctrine,
+      finalDoctrine: {
+        rock: this.coachRuntime.rock.doctrine,
+        paper: this.coachRuntime.paper.doctrine,
+        scissors: this.coachRuntime.scissors.doctrine,
+      },
+      doctrineTicks: {
+        rock: { ...this.doctrineTicks.rock },
+        paper: { ...this.doctrineTicks.paper },
+        scissors: { ...this.doctrineTicks.scissors },
+      },
+      doctrineLosses: {
+        rock: { ...this.doctrineLosses.rock },
+        paper: { ...this.doctrineLosses.paper },
+        scissors: { ...this.doctrineLosses.scissors },
+      },
+      firstEliminatedFaction: this.factionEliminationOrder[0] ?? null,
+      prematurePreyWipeouts: [...this.prematurePreyWipeouts],
+      predatorWipeFacilitated: [...this.predatorWipeFacilitated],
+      successfulBaits: { ...this.successfulBaits },
+      successfulEscapes: { ...this.successfulEscapes },
+      failedFormationChanges: { ...this.failedFormationChanges },
+      betrayalTimingScore: { ...this.betrayalTimingScore },
+      doctrineSwitches: { ...this.doctrineSwitches },
+    };
   }
 
   /**
@@ -875,6 +1656,7 @@ export class BattleSimulation {
     const elimCounts = this.getEliminationCounts();
     const winner = this.winner;
     const isDraw = this.isDraw || winner === null;
+    const strategicTelemetry = this.buildStrategicTelemetry();
 
     let runnerUp: FactionId | null = null;
     let thirdPlace: FactionId | null = null;
@@ -882,14 +1664,12 @@ export class BattleSimulation {
     if (!isDraw && winner !== null) {
       const losers = FACTION_LIST.filter((f) => f !== winner);
 
-      // Check if both losers were wiped on the exact same tick
       const firstBatch = this.factionEliminationBatches[0];
       const bothWipedTogether =
         firstBatch !== undefined &&
         losers.every((f) => firstBatch.factions.includes(f));
 
       if (bothWipedTogether) {
-        // Faction-neutral placement tie-break: higher eliminations -> deterministic hash
         const ordered = [...losers].sort((a, b) => {
           if (elimCounts[b] !== elimCounts[a]) return elimCounts[b] - elimCounts[a];
           return (
@@ -905,7 +1685,6 @@ export class BattleSimulation {
         runnerUp = losers.find((f) => f !== thirdPlace) ?? losers[1];
       }
     } else {
-      // Explicit draw: any faction eliminated prior to the draw is explicitly thirdPlace
       const priorEliminated = FACTION_LIST.filter(
         (f) => !this.tiedFactions.includes(f),
       );
@@ -913,7 +1692,6 @@ export class BattleSimulation {
       runnerUp = null;
     }
 
-    // Score fantasy points per athlete via single authoritative function
     const performers = this.canonicalAthletes.map((a) => {
       const score = calculateAthleteMatchFantasyPoints({
         faction: a.faction,
@@ -945,7 +1723,6 @@ export class BattleSimulation {
 
     const mvp = performers[0];
 
-    // Turning point & headline
     const wipeEvent = this.eliminationsLog.find(
       (e) => e.remainingCounts[e.victimFaction] === 0,
     );
@@ -967,18 +1744,24 @@ export class BattleSimulation {
           : `Overtime Deadlock Draw in S${this.season} W${this.week} (${tiedNames})`;
     } else {
       const winMeta = FACTIONS[winner];
+      const winDocLabel =
+        DOCTRINE_PROFILES[strategicTelemetry.primaryDoctrine[winner]].label;
+      const prematureCulprit = strategicTelemetry.prematurePreyWipeouts[0];
       const firstWipe = this.factionEliminationOrder[0];
-      turningPoint = wipeEvent
-        ? `At ${wipeEvent.time.toFixed(1)}s, ${wipeEvent.killerName} (${FACTIONS[wipeEvent.killerFaction].name}) eliminated the final ${FACTIONS[wipeEvent.victimFaction].name} athlete, tilting the endgame in favor of ${winMeta.teamName}.`
-        : firstWipe
-          ? `${FACTIONS[firstWipe].teamName} fell first, allowing ${winMeta.teamName} to control the closing phase.`
-          : `${winMeta.teamName} executed ${TACTIC_PROFILES[this.tactics[winner]].label} cleanly through the final whistle.`;
+      turningPoint = prematureCulprit
+        ? `At ${wipeEvent ? wipeEvent.time.toFixed(1) : this.clock.toFixed(1)}s, ${FACTIONS[prematureCulprit].teamName} prematurely eliminated their own prey (${FACTIONS[FACTIONS[prematureCulprit].prey].name}), opening the path for ${winMeta.teamName} (${winDocLabel}) to sweep.`
+        : wipeEvent
+          ? `At ${wipeEvent.time.toFixed(1)}s, ${wipeEvent.killerName} (${FACTIONS[wipeEvent.killerFaction].name}) eliminated the final ${FACTIONS[wipeEvent.victimFaction].name} athlete, allowing ${winMeta.teamName} (${winDocLabel}) to close out the endgame.`
+          : firstWipe
+            ? `${FACTIONS[firstWipe].teamName} fell first, allowing ${winMeta.teamName} to control the closing phase.`
+            : `${winMeta.teamName} executed ${TACTIC_PROFILES[this.tactics[winner]].label} + ${winDocLabel} cleanly through the final whistle.`;
       headline = `${winMeta.teamName} Claim S${this.season} W${this.week} Victory Behind ${mvp.name}'s ${mvp.eliminations}-Elimination Showcase`;
     }
 
     return {
       id: this.matchId,
       seed: this.seed,
+      arenaVersion: this.arenaVersion,
       season: this.season,
       week: this.week,
       matchInWeek: this.matchInWeek,
@@ -995,6 +1778,8 @@ export class BattleSimulation {
       finalCounts,
       eliminationsByFaction: elimCounts,
       tacticsUsed: { ...this.tactics },
+      doctrinesUsed: { ...strategicTelemetry.primaryDoctrine },
+      strategicTelemetry,
       mvp,
       turningPoint,
       headline,
@@ -1016,6 +1801,7 @@ export function runHeadlessMatch(
   profiles: AthleteProfile[],
   coaches: Record<FactionId, CoachState>,
   seed?: number,
+  standings?: Record<FactionId, FactionStanding>,
 ): { sim: BattleSimulation; archive: MatchArchiveRecord } {
   const sim = new BattleSimulation(
     matchId,
@@ -1025,6 +1811,7 @@ export function runHeadlessMatch(
     profiles,
     coaches,
     seed,
+    standings,
   );
   while (!sim.finished) {
     sim.stepFixed();
