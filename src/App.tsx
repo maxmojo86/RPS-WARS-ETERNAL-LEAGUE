@@ -336,41 +336,63 @@ function AppContent() {
               </div>
             )}
 
-          {/* Post-Match Winner / Draw & MVP Lower-Banner (non-obstructive upper-center) */}
+          {/* Post-Match Winner / Championship Ceremony & MVP Lower-Banner (non-obstructive upper-center) */}
           {uiState.snapshot.phase === 'post_match' &&
-            uiState.snapshot.lastArchive && (
-              <div className="fixed top-4 left-1/2 -translate-x-1/2 hidden lg:flex items-center gap-4 px-5 py-2.5 rounded-lg bg-[#0b111e]/92 border border-slate-700/85 shadow-xl pointer-events-auto">
-                <div>
-                  <div className="text-[11px] text-slate-400 font-medium">
-                    Season {uiState.snapshot.lastArchive.season} · Week{' '}
-                    {uiState.snapshot.lastArchive.week} Final · Analyst Desk Live
-                  </div>
-                  <div className="font-display text-xl font-extrabold tracking-wide text-white flex items-center gap-2">
-                    {uiState.snapshot.lastArchive.isDraw ||
-                    uiState.snapshot.lastArchive.winner === null ? (
-                      <span className="text-slate-200">
-                        {uiState.snapshot.lastArchive.drawReason === 'arena_wipeout'
-                          ? 'Arena Wipeout Draw'
-                          : 'Official Draw'}
+            uiState.snapshot.lastArchive && (() => {
+              const arch = uiState.snapshot.lastArchive;
+              const isChampCeremony =
+                arch.week === uiState.snapshot.seasonWeeksTarget &&
+                arch.matchInWeek === 3;
+              return (
+                <div
+                  className={`fixed top-4 left-1/2 -translate-x-1/2 hidden lg:flex items-center gap-4 px-5 py-2.5 rounded-lg bg-[#0b111e]/94 shadow-xl pointer-events-auto border ${
+                    isChampCeremony ? 'border-amber-400/85' : 'border-slate-700/85'
+                  }`}
+                >
+                  {isChampCeremony && (
+                    <img
+                      src="/assets/tesseract-logo.png"
+                      alt="The Tesseract Official Stadium Logo"
+                      className="h-12 w-auto object-contain shrink-0"
+                    />
+                  )}
+                  <div>
+                    <div
+                      className={`text-[11px] font-medium ${
+                        isChampCeremony
+                          ? 'text-amber-300 font-bold uppercase tracking-wider'
+                          : 'text-slate-400'
+                      }`}
+                    >
+                      {isChampCeremony
+                        ? `The Tesseract · Season ${arch.season} Championship Ceremony`
+                        : `Season ${arch.season} · Week ${arch.week} Final · Analyst Desk Live`}
+                    </div>
+                    <div className="font-display text-xl font-extrabold tracking-wide text-white flex items-center gap-2">
+                      {arch.isDraw || arch.winner === null ? (
+                        <span className="text-slate-200">
+                          {arch.drawReason === 'arena_wipeout'
+                            ? 'Arena Wipeout Draw'
+                            : 'Official Draw'}
+                        </span>
+                      ) : (
+                        <span
+                          style={{
+                            color: FACTIONS[arch.winner].primaryHex,
+                          }}
+                        >
+                          {FACTIONS[arch.winner].teamName}
+                          {isChampCeremony ? ' · Champions' : ''}
+                        </span>
+                      )}
+                      <span className="text-slate-500 text-sm font-sans font-normal">
+                        · MVP {arch.mvp.name} ({arch.mvp.eliminations}K)
                       </span>
-                    ) : (
-                      <span
-                        style={{
-                          color:
-                            FACTIONS[uiState.snapshot.lastArchive.winner].primaryHex,
-                        }}
-                      >
-                        {FACTIONS[uiState.snapshot.lastArchive.winner].teamName}
-                      </span>
-                    )}
-                    <span className="text-slate-500 text-sm font-sans font-normal">
-                      · MVP {uiState.snapshot.lastArchive.mvp.name} (
-                      {uiState.snapshot.lastArchive.mvp.eliminations}K)
-                    </span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
           {/* Collapsible Unified Bottom Broadcast Commentary Dock */}
           <CommentaryDock

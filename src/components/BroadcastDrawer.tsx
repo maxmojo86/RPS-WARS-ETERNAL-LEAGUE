@@ -147,13 +147,33 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
         {/* ================= LEAGUE & STANDINGS ================= */}
         {openTab === 'league' && (
           <>
+            {/* Official Venue Information Panel */}
+            <div className="p-3.5 rounded-lg bg-[#0f172a] border border-sky-500/35 flex items-center gap-4">
+              <img
+                src="/assets/tesseract-logo.png"
+                alt="The Tesseract Official Stadium Logo"
+                className="h-14 w-auto object-contain shrink-0"
+              />
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-[10px] font-bold uppercase tracking-[0.18em] text-sky-400">
+                  OFFICIAL VENUE INFORMATION
+                </div>
+                <div className="font-display text-lg font-black text-white tracking-wide leading-tight">
+                  THE TESSERACT
+                </div>
+                <div className="text-[11px] text-slate-300 leading-snug">
+                  Projected 4D Hypercube Arena · Hexagonal Pitch (R = 28.62m · 2,128 m²) · 6 Equal Grandstands · Official Rules v1.1 (42s Reg / 120s Cap)
+                </div>
+              </div>
+            </div>
+
             <div className="flex items-center justify-between gap-3">
               <div>
                 <h2 className="font-display text-xl font-bold tracking-wide text-white">
                   Season {leagueState.season} Standings
                 </h2>
                 <p className="text-xs text-slate-400">
-                  Week {leagueState.week} of 6 · Match {leagueState.matchInWeek} of 3 · {leagueState.totalMatchesCompleted} total archived
+                  Week {leagueState.week} of {snapshot.seasonWeeksTarget} · Match {leagueState.matchInWeek} of 3 · {leagueState.totalMatchesCompleted} total archived
                 </p>
               </div>
               <button
@@ -735,8 +755,20 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
 
             {/* Records & Season Champions */}
             <div className="p-3 rounded-lg bg-[#0f172a] border border-slate-800 space-y-2 text-xs">
-              <div className="font-semibold text-white">
-                Persistent Broadcast Records
+              <div className="flex items-center justify-between gap-3 pb-1.5 border-b border-slate-800/80">
+                <div>
+                  <div className="font-semibold text-white">
+                    Persistent Broadcast Records &amp; Championship Honour Roll
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    Home Venue: The Tesseract (historical venue records preserved)
+                  </div>
+                </div>
+                <img
+                  src="/assets/tesseract-logo.png"
+                  alt="The Tesseract Official Stadium Logo"
+                  className="h-9 w-auto object-contain shrink-0"
+                />
               </div>
               <div className="text-slate-300 space-y-1">
                 <div>

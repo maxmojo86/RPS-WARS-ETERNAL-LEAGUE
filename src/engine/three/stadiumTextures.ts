@@ -16,11 +16,12 @@ export const TURF_UV_HALF_EXTENT = HEX_CIRCUMRADIUS * 1.03;
 /** Official stadium emblem asset path for THE TESSERACT (transparent PNG). */
 export const TESSERACT_EMBLEM_URL = '/assets/tesseract-emblem.png';
 
-/**
- * Loads the official transparent PNG emblem using Three.js TextureLoader.
- * Safe in headless/Node environments where DOM Image is unavailable.
- */
-export function loadTesseractEmblemTexture(
+/** Official stadium logo asset path for THE TESSERACT (2000x1520 transparent PNG). */
+export const TESSERACT_LOGO_URL = '/assets/tesseract-logo.png';
+export const TESSERACT_LOGO_ASPECT = 2000 / 1520;
+
+function loadTransparentPngTexture(
+  url: string,
   maxAnisotropy: number,
   onLoad?: (texture: THREE.Texture, image: HTMLImageElement) => void,
 ): THREE.Texture | null {
@@ -28,7 +29,7 @@ export function loadTesseractEmblemTexture(
     return null;
   }
   const loader = new THREE.TextureLoader();
-  const texture = loader.load(TESSERACT_EMBLEM_URL, (loadedTex) => {
+  const texture = loader.load(url, (loadedTex) => {
     loadedTex.colorSpace = THREE.SRGBColorSpace;
     loadedTex.anisotropy = Math.min(maxAnisotropy, 8);
     loadedTex.needsUpdate = true;
@@ -40,6 +41,28 @@ export function loadTesseractEmblemTexture(
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.anisotropy = Math.min(maxAnisotropy, 8);
   return texture;
+}
+
+/**
+ * Loads the official transparent PNG emblem using Three.js TextureLoader.
+ * Safe in headless/Node environments where DOM Image is unavailable.
+ */
+export function loadTesseractEmblemTexture(
+  maxAnisotropy: number,
+  onLoad?: (texture: THREE.Texture, image: HTMLImageElement) => void,
+): THREE.Texture | null {
+  return loadTransparentPngTexture(TESSERACT_EMBLEM_URL, maxAnisotropy, onLoad);
+}
+
+/**
+ * Loads the official transparent PNG stadium logo using Three.js TextureLoader.
+ * Safe in headless/Node environments where DOM Image is unavailable.
+ */
+export function loadTesseractLogoTexture(
+  maxAnisotropy: number,
+  onLoad?: (texture: THREE.Texture, image: HTMLImageElement) => void,
+): THREE.Texture | null {
+  return loadTransparentPngTexture(TESSERACT_LOGO_URL, maxAnisotropy, onLoad);
 }
 
 /**

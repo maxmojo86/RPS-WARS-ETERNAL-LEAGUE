@@ -14,6 +14,8 @@ import {
   createTurfTexture,
   DynamicRibbonBoard,
   loadTesseractEmblemTexture,
+  loadTesseractLogoTexture,
+  TESSERACT_LOGO_ASPECT,
   TURF_UV_HALF_EXTENT,
 } from './stadiumTextures';
 import { HypercubeJumbotron } from './hypercubeJumbotron';
@@ -686,8 +688,9 @@ export function buildChampionshipStadium(
     jumbotron,
   );
 
-  // 8b. Official Tesseract PNG Emblem loaded once via Three.js TextureLoader
-  // Applied to: (1) Hexagonal pitch center, (2) 4-sided Stadium exterior signage, (3) Jumbotron screens.
+  // 8b. Official Tesseract PNG Emblem & Stadium Logo loaded via Three.js TextureLoader
+  // Emblem: hexagonal pitch center + Jumbotron scoreboard screens.
+  // Stadium Logo (2000x1520): 4-sided stadium exterior signage + Jumbotron Championship Ceremonies.
   let stadiumDisposed = false;
   const emblemTex = loadTesseractEmblemTexture(maxAnisotropy, (_tex, img) => {
     if (stadiumDisposed) return;
@@ -695,12 +698,22 @@ export function buildChampionshipStadium(
     jumbotron.setEmblemImage(img);
   });
   if (emblemTex) {
-    const exteriorSignGeo = new THREE.PlaneGeometry(22, 22); // Exact 1:1 PNG aspect ratio
+    disposables.push(emblemTex);
+  }
+
+  const logoTex = loadTesseractLogoTexture(maxAnisotropy, (_tex, img) => {
+    if (stadiumDisposed) return;
+    jumbotron.setLogoImage(img);
+  });
+  if (logoTex) {
+    const signWidth = 28.0;
+    const signHeight = signWidth / TESSERACT_LOGO_ASPECT; // Exact 2000:1520 proportions preserved
+    const exteriorSignGeo = new THREE.PlaneGeometry(signWidth, signHeight);
     const exteriorSignMat = new THREE.MeshStandardMaterial({
-      map: emblemTex,
+      map: logoTex,
       emissive: 0xffffff,
-      emissiveMap: emblemTex,
-      emissiveIntensity: 0.42,
+      emissiveMap: logoTex,
+      emissiveIntensity: 0.44,
       roughness: 0.25,
       metalness: 0.08,
       transparent: true,
@@ -722,7 +735,7 @@ export function buildChampionshipStadium(
       signMesh.rotation.y = face.rotY;
       group.add(signMesh);
     }
-    disposables.push(emblemTex, exteriorSignGeo, exteriorSignMat);
+    disposables.push(logoTex, exteriorSignGeo, exteriorSignMat);
   }
 
   // 9. Instanced Animated Stadium Crowd (equal capacity across all 6 stands / 3 factions)

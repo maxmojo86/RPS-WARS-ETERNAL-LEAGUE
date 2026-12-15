@@ -175,6 +175,7 @@ export class HypercubeJumbotron {
   private lastDrawKey = '';
   private lastSnapshot: LiveMatchSnapshot | null = null;
   private emblemImage: HTMLImageElement | null = null;
+  private logoImage: HTMLImageElement | null = null;
   private drawCooldown = 0;
   private quality: BroadcastQualityId = 'high';
   private reducedMotion = false;
@@ -354,6 +355,17 @@ export class HypercubeJumbotron {
       this.drawScoreboard(this.lastSnapshot);
     } else {
       this.drawStandbyScreen();
+    }
+  }
+
+  /**
+   * Supplies the loaded official Tesseract PNG stadium logo for Championship Ceremonies.
+   */
+  public setLogoImage(img: HTMLImageElement): void {
+    this.logoImage = img;
+    this.lastDrawKey = '';
+    if (this.lastSnapshot) {
+      this.drawScoreboard(this.lastSnapshot);
     }
   }
 
@@ -641,22 +653,25 @@ export class HypercubeJumbotron {
       sub = `MVP ${snap.lastArchive.mvp.name} (${snap.lastArchive.mvp.eliminations}K) · ${snap.lastArchive.durationSeconds}s`;
     }
 
-    if (this.emblemImage && !isKissCam && !isMikeCheck) {
+    const bannerGraphic = isChampionship && this.logoImage ? this.logoImage : this.emblemImage;
+    if (bannerGraphic && !isKissCam && !isMikeCheck) {
+      const boxW = isChampionship && this.logoImage ? 136 : 104;
+      const boxH = isChampionship && this.logoImage ? 104 : 104;
       drawImagePreserveAspect(
         ctx,
-        this.emblemImage,
-        102,
+        bannerGraphic,
+        106,
         bannerY + bannerH * 0.5,
-        104,
-        104,
+        boxW,
+        boxH,
       );
       drawImagePreserveAspect(
         ctx,
-        this.emblemImage,
-        W - 102,
+        bannerGraphic,
+        W - 106,
         bannerY + bannerH * 0.5,
-        104,
-        104,
+        boxW,
+        boxH,
       );
     }
 

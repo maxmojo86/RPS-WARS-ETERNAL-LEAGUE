@@ -148,11 +148,22 @@ export function RPSNBroadcastOverlay({
     ? ALL_BROADCAST_VOICES[snapshot.activeVoiceId]
     : null;
 
+  const isChampionshipCeremony =
+    snapshot.phase === 'post_match' &&
+    snapshot.lastArchive !== null &&
+    snapshot.lastArchive.week === snapshot.seasonWeeksTarget &&
+    snapshot.lastArchive.matchInWeek === 3;
+
   return (
     <div className="fixed inset-0 z-20 pointer-events-none select-none flex flex-col justify-between">
       {/* WebGL Recovery 2D Fallback Slate (prevents black OBS frame during context restore) */}
       {!webglHealthy && (
         <div className="fixed inset-0 z-10 bg-[#090f1c] flex flex-col items-center justify-center p-8 text-center">
+          <img
+            src="/assets/tesseract-logo.png"
+            alt="The Tesseract Official Stadium Logo"
+            className="h-24 w-auto mb-4 object-contain"
+          />
           <RPSNLogoSVG
             programmeTitle={programmeMeta.title}
             accentHex={programmeMeta.accentHex}
@@ -380,13 +391,52 @@ export function RPSNBroadcastOverlay({
 
       {/* CENTER BROADCAST SLATES (Distinct TV Packages for All 5 Programmes + Operator Modes) */}
       <div className="relative z-20 flex-1 flex items-center justify-center px-6">
+        {/* Championship Ceremony Official Presentation Banner (Season Finale) */}
+        {isChampionshipCeremony &&
+          snapshot.lastArchive &&
+          (broadcastSegment === 'post_match_discussion' ||
+            broadcastSegment === 'live_match') && (
+            <div className="self-end mb-2 w-full max-w-3xl bg-[#090f1c]/95 border-2 border-amber-400/85 rounded-xl px-6 py-4 shadow-2xl flex items-center justify-between gap-5">
+              <div className="flex items-center gap-4 min-w-0">
+                <img
+                  src="/assets/tesseract-logo.png"
+                  alt="The Tesseract Official Stadium Logo"
+                  className="h-16 w-auto object-contain shrink-0"
+                />
+                <div className="min-w-0">
+                  <div className="text-[11px] font-extrabold tracking-[0.22em] uppercase text-amber-400">
+                    THE TESSERACT · SEASON {snapshot.lastArchive.season} CHAMPIONSHIP CEREMONY
+                  </div>
+                  <div className="font-display text-2xl font-black text-white truncate mt-0.5">
+                    {snapshot.lastArchive.isDraw || !snapshot.lastArchive.winner
+                      ? 'SEASON FINALE OFFICIAL DRAW'
+                      : `${FACTIONS[snapshot.lastArchive.winner].teamName.toUpperCase()} — SEASON CHAMPIONS`}
+                  </div>
+                  <div className="text-xs text-slate-300 mt-0.5 truncate">
+                    Finals MVP: {snapshot.lastArchive.mvp.name} (
+                    {snapshot.lastArchive.mvp.eliminations}K) ·{' '}
+                    {snapshot.lastArchive.durationSeconds}s
+                  </div>
+                </div>
+              </div>
+              <div className="text-right shrink-0">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                  TROPHY PRESENTATION
+                </div>
+                <div className="font-mono text-sm font-black text-white tabular-nums mt-0.5">
+                  S{snapshot.lastArchive.season} FINALE
+                </div>
+              </div>
+            </div>
+          )}
+
         {/* Operator Intermission Slate */}
         {broadcastSegment === 'intermission_slate' && (
           <div className="w-full max-w-2xl bg-[#090f1c]/96 border border-sky-500/70 rounded-xl p-8 shadow-2xl text-center">
             <img
-              src="/assets/tesseract-emblem.png"
-              alt="The Tesseract Official Emblem"
-              className="w-16 h-16 mx-auto mb-3 object-contain"
+              src="/assets/tesseract-logo.png"
+              alt="The Tesseract Official Stadium Logo"
+              className="h-28 w-auto mx-auto mb-4 object-contain"
             />
             <div className="text-xs font-extrabold tracking-[0.22em] uppercase text-sky-400">
               RPSN NETWORK INTERMISSION
@@ -405,6 +455,11 @@ export function RPSNBroadcastOverlay({
         {/* Operator Scheduled Maintenance Slate */}
         {broadcastSegment === 'maintenance_slate' && (
           <div className="w-full max-w-2xl bg-[#090f1c]/96 border border-amber-500/80 rounded-xl p-8 shadow-2xl text-center">
+            <img
+              src="/assets/tesseract-logo.png"
+              alt="The Tesseract Official Stadium Logo"
+              className="h-24 w-auto mx-auto mb-3 object-contain"
+            />
             <div className="text-xs font-extrabold tracking-[0.22em] uppercase text-amber-400">
               RPSN BROADCAST OPERATIONS
             </div>
@@ -424,9 +479,9 @@ export function RPSNBroadcastOverlay({
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
               <div className="flex items-center gap-3.5">
                 <img
-                  src="/assets/tesseract-emblem.png"
-                  alt="The Tesseract Official Emblem"
-                  className="w-11 h-11 object-contain shrink-0"
+                  src="/assets/tesseract-logo.png"
+                  alt="The Tesseract Official Stadium Logo"
+                  className="h-12 w-auto object-contain shrink-0"
                 />
                 <div>
                   <div className="text-xs font-extrabold tracking-[0.2em] uppercase text-sky-400">
@@ -496,15 +551,15 @@ export function RPSNBroadcastOverlay({
         {/* Pre-Match Analysis Lower-Third Venue Title Card (keeps 3D stadium flyover unobstructed) */}
         {broadcastSegment === 'pre_match_analysis' && (
           <div className="self-end mb-2 w-full max-w-2xl bg-[#090f1c]/92 border border-sky-500/70 rounded-xl px-5 py-3.5 shadow-2xl flex items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5 min-w-0">
+            <div className="flex items-center gap-4 min-w-0">
               <img
-                src="/assets/tesseract-emblem.png"
-                alt="The Tesseract Official Emblem"
-                className="w-12 h-12 object-contain shrink-0"
+                src="/assets/tesseract-logo.png"
+                alt="The Tesseract Official Stadium Logo"
+                className="h-14 w-auto object-contain shrink-0"
               />
               <div className="min-w-0">
                 <div className="text-[11px] font-extrabold tracking-[0.2em] uppercase text-sky-400">
-                  LIVE FROM THE TESSERACT · PRE-MATCH ANALYSIS
+                  LIVE FROM THE TESSERACT · PRE-MATCH INTRODUCTION
                 </div>
                 <div className="font-display text-xl font-black text-white truncate">
                   SEASON {snapshot.season} · WEEK {snapshot.week} · MATCH {snapshot.matchInWeek}
@@ -526,11 +581,11 @@ export function RPSNBroadcastOverlay({
         {broadcastSegment === 'team_introductions' && (
           <div className="w-full max-w-4xl bg-[#090f1c]/94 border border-emerald-500/60 rounded-xl p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
-              <div className="flex items-center gap-3.5">
+              <div className="flex items-center gap-4">
                 <img
-                  src="/assets/tesseract-emblem.png"
-                  alt="The Tesseract Official Emblem"
-                  className="w-11 h-11 object-contain shrink-0"
+                  src="/assets/tesseract-logo.png"
+                  alt="The Tesseract Official Stadium Logo"
+                  className="h-14 w-auto object-contain shrink-0"
                 />
                 <div>
                   <div className="text-xs font-bold tracking-[0.18em] uppercase text-emerald-400">
@@ -972,11 +1027,11 @@ export function RPSNBroadcastOverlay({
         {broadcastSegment === 'next_fixture_preview' && (
           <div className="w-full max-w-3xl bg-[#090f1c]/94 border border-slate-700/90 rounded-xl p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
-              <div className="flex items-center gap-3.5">
+              <div className="flex items-center gap-4">
                 <img
-                  src="/assets/tesseract-emblem.png"
-                  alt="The Tesseract Official Emblem"
-                  className="w-11 h-11 object-contain shrink-0"
+                  src="/assets/tesseract-logo.png"
+                  alt="The Tesseract Official Stadium Logo"
+                  className="h-12 w-auto object-contain shrink-0"
                 />
                 <div>
                   <div className="text-xs font-bold tracking-[0.18em] uppercase text-emerald-400">
