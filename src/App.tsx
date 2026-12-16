@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Archive, Crosshair, MessageSquare, Radio, Trophy, Users } from 'lucide-react';
 import { BroadcastDrawer, DrawerTab } from './components/BroadcastDrawer';
 import { BroadcastErrorBoundary } from './components/BroadcastErrorBoundary';
@@ -21,6 +21,7 @@ import {
   CameraMode,
   SchedulePresetId,
 } from './types/league';
+import { isPrivateCharacterLabRoute } from './shared/characterLabTypes';
 
 function parseBroadcastUrlConfig(): Partial<BroadcastConfig> {
   if (typeof window === 'undefined') return {};
@@ -79,6 +80,10 @@ function parseBroadcastUrlConfig(): Partial<BroadcastConfig> {
     reducedEffects,
   };
 }
+
+const LazyCharacterLabApp = lazy(
+  () => import('./characterLab/CharacterLabApp'),
+);
 
 function AppContent() {
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -464,6 +469,29 @@ function AppContent() {
 }
 
 export default function App() {
+  const isLab =
+    typeof window !== 'undefined' &&
+    isPrivateCharacterLabRoute(
+      window.location.pathname,
+      window.location.search,
+    );
+
+  if (isLab) {
+    return (
+      <BroadcastErrorBoundary>
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#090d16] text-slate-300 flex items-center justify-center text-xs font-mono">
+              Loading private RPSN Character Lab...
+            </div>
+          }
+        >
+          <LazyCharacterLabApp />
+        </Suspense>
+      </BroadcastErrorBoundary>
+    );
+  }
+
   return (
     <BroadcastErrorBoundary>
       <AppContent />

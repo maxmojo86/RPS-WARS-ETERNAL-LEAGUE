@@ -666,6 +666,24 @@ export function OperatorDiagnosticsModal({
               </div>
             )}
           </div>
+
+          {/* Private Developer Utility Entry (Hidden from Public Broadcast) */}
+          <div className="bg-[#11192b] border border-slate-800 rounded-lg p-4 flex items-center justify-between gap-4">
+            <div>
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                RPSN Character Lab (Developer Asset Pipeline)
+              </div>
+              <div className="text-xs text-slate-400 mt-0.5">
+                Private authenticated Rodin v2.5 3D commentator mesh &amp; GLB inspection studio. Isolated from live broadcast.
+              </div>
+            </div>
+            <a
+              href="/character-lab"
+              className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-sky-300 whitespace-nowrap shrink-0"
+            >
+              Open Character Lab
+            </a>
+          </div>
         </div>
       </div>
     </div>
