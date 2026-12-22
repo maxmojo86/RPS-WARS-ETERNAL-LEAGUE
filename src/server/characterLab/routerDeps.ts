@@ -1,46 +1,36 @@
-import path from 'node:path';
-import { CommentatorAssetManager } from './assetManager.ts';
-import { CharacterLabAuthManager } from './auth.ts';
-import { CharacterLabJobStore } from './jobStore.ts';
-import {
-  createOfficialFalAdapter,
-  type FalClientAdapter,
-} from './rodinService.ts';
+import type { CharacterLabAssetManager } from './assetManager.ts';
+import type { CharacterLabAuthManager } from './auth.ts';
+import type { ICharacterLabStore } from './durableStore.ts';
+import type { MeshyFalAdapter } from './meshyService.ts';
+import type { RodinFalAdapter } from './rodinService.ts';
+import type { FalWebhookVerifier } from './webhookVerifier.ts';
 
-export interface CharacterLabAssetManagerAdapter {
-  auth: CharacterLabAuthManager;
-  jobStore: CharacterLabJobStore;
-  assetManager: CommentatorAssetManager;
-  fal: FalClientAdapter;
-  extraAllowedHosts: string[];
-  minPollIntervalMs: number;
+export interface CharacterLabRouterDeps {
+  dataDir?: string;
+  publicAssetsDir?: string;
+  privateAssetsDir?: string;
+  store?: ICharacterLabStore;
+  auth?: CharacterLabAuthManager;
+  rodinAdapter?: RodinFalAdapter;
+  meshyAdapter?: MeshyFalAdapter;
+  assetManager?: CharacterLabAssetManager;
+  webhookVerifier?: FalWebhookVerifier;
+  getFalKey?: () => string | undefined;
+  getNodeEnv?: () => string | undefined;
+  getEnvPasscode?: () => string | undefined;
+  getAllowLocalBootstrap?: () => boolean;
+  getEnvRodinEnabled?: () => boolean;
+  getEnvRiggingEnabled?: () => boolean;
+  getStorageDurable?: () => boolean;
+  getRodinDailyLimit?: () => number;
+  getRiggingDailyLimit?: () => number;
+  getDailyBudgetUsd?: () => number;
+  getLiveImportedCommentatorsEnabled?: () => boolean;
+  getWebhookBaseUrl?: () => string | undefined;
+  extraAllowedArtifactHosts?: string[];
+  allowHttpForAllowedHosts?: boolean;
+  fetchImpl?: typeof fetch;
 }
 
-export function createRouterDeps(
-  overrides?: Partial<CharacterLabAssetManagerAdapter>,
-): CharacterLabAssetManagerAdapter {
-  const rootDir = process.cwd();
-  const dataDir = path.resolve(rootDir, '.data');
-  const publicDir = path.resolve(rootDir, 'public');
-
-  return {
-    auth:
-      overrides?.auth ??
-      new CharacterLabAuthManager({
-        dataDir,
-      }),
-    jobStore:
-      overrides?.jobStore ??
-      new CharacterLabJobStore({
-        dataDir,
-      }),
-    assetManager:
-      overrides?.assetManager ??
-      new CommentatorAssetManager({
-        publicDir,
-      }),
-    fal: overrides?.fal ?? createOfficialFalAdapter(),
-    extraAllowedHosts: overrides?.extraAllowedHosts ?? [],
-    minPollIntervalMs: overrides?.minPollIntervalMs ?? 1200,
-  };
-}
+/** Alias preserved for server.ts imports */
+export type CharacterLabAssetManagerAdapter = CharacterLabRouterDeps;

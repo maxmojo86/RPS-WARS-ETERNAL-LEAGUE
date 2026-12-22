@@ -2,17 +2,35 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import express, { type Express, type NextFunction, type Request, type Response } from 'express';
-import { createCharacterLabRouter } from './src/server/characterLab/router.ts';
-import type { CharacterLabAssetManagerAdapter } from './src/server/characterLab/routerDeps.ts';
+import express, {
+  type Express,
+  type NextFunction,
+  type Request,
+  type Response,
+} from 'express';
+import { createCharacterLabRuntime } from './src/server/characterLab/router.ts';
+import type { CharacterLabRouterDeps } from './src/server/characterLab/routerDeps.ts';
 import { redactSecrets } from './src/server/characterLab/security.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export interface CreateServerOptions {
-  characterLabDeps?: Partial<CharacterLabAssetManagerAdapter>;
+  characterLabDeps?: Partial<CharacterLabRouterDeps>;
   mode?: 'development' | 'production' | 'api_only';
+  trustProxy?: boolean | number | string;
+}
+
+function resolveTrustProxySetting(
+  explicit?: boolean | number | string,
+): boolean | number | string {
+  if (explicit !== undefined) return explicit;
+  const raw = (process.env.CHARACTER_LAB_TRUST_PROXY ?? 'false').trim().toLowerCase();
+  if (raw === '' || raw === 'false' || raw === '0') return false;
+  if (raw === 'true') return 1;
+  const num = Number.parseInt(raw, 10);
+  if (Number.isInteger(num) && num >= 1 && num <= 5) return num;
+  return raw;
 }
 
 export async function createServerApp(
@@ -20,13 +38,52 @@ export async function createServerApp(
 ): Promise<Express> {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  // Never blindly trust arbitrary X-Forwarded-For unless CHARACTER_LAB_TRUST_PROXY is configured
+  app.set('trust proxy', resolveTrustProxySetting(options.trustProxy));
 
-  // Private Character Lab API routes (no wildcard CORS)
-  app.use(
-    '/api/character-lab',
-    createCharacterLabRouter(options.characterLabDeps),
-  );
+  const runtime = createCharacterLabRuntime(options.characterLabDeps);
+
+  // Public health check endpoint for Render / load balancers (ZERO secrets exposed)
+  app.get('/healthz', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      ok: true,
+      status: 'healthy',
+      service: 'rpsn-eternal-league',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Public read-only approved broadcast commentator asset manifest feed
+  // Zero fal calls, zero Character Lab authentication or secret exposure
+  app.get('/api/broadcast/commentator-assets', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'public, max-age=15');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const enabled = runtime.getLiveImportedCommentatorsEnabled();
+    const payload =
+      runtime.assetManager.getPublicBroadcastCommentatorAssets(enabled);
+    res.status(200).json(payload);
+  });
+
+  // Public read-only serving of approved immutable commentator assets (works in dev & prod)
+  const publicAssetsDir = runtime.assetManager.getPublicAssetsDir();
+  if (fs.existsSync(publicAssetsDir)) {
+    app.use(
+      '/assets/characters',
+      (_req: Request, res: Response, next: NextFunction) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        next();
+      },
+      express.static(publicAssetsDir, {
+        fallthrough: true,
+        etag: true,
+        maxAge: '1d',
+      }),
+    );
+  }
+
+  // Private Character Lab V2 API routes (no wildcard CORS, private no-store headers)
+  app.use('/api/character-lab', runtime.router);
 
   // Express error handler (handles oversized payloads & unexpected errors with secret redaction)
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
@@ -35,7 +92,8 @@ export async function createServerApp(
       return;
     }
     const type = (err as { type?: string })?.type;
-    const status = (err as { status?: number; statusCode?: number })?.status ??
+    const status =
+      (err as { status?: number; statusCode?: number })?.status ??
       (err as { statusCode?: number })?.statusCode ??
       500;
 
@@ -77,7 +135,8 @@ export async function createServerApp(
 
   const distDir = path.resolve(__dirname, 'dist');
   const distIndexHtml = path.join(distDir, 'index.html');
-  const isRunningViaTsx = process.execArgv.some((arg) => arg.includes('tsx')) ||
+  const isRunningViaTsx =
+    process.execArgv.some((arg) => arg.includes('tsx')) ||
     Boolean(process.env.TSX_TSCONFIG_PATH);
 
   const resolvedMode: 'development' | 'production' | 'api_only' =
@@ -97,11 +156,6 @@ export async function createServerApp(
     });
     app.use(vite.middlewares);
   } else if (resolvedMode === 'production') {
-    const publicDir = path.resolve(__dirname, 'public');
-    if (fs.existsSync(publicDir)) {
-      // Serve newly approved public/assets/characters/... even after vite build
-      app.use('/assets/characters', express.static(path.join(publicDir, 'assets', 'characters')));
-    }
     app.use(express.static(distDir));
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/')) {
@@ -109,7 +163,7 @@ export async function createServerApp(
           error: {
             code: 'JOB_NOT_FOUND',
             message: 'API endpoint not found.',
-            remedy: 'Check the Character Lab API route path.',
+            remedy: 'Check the API route path.',
             retryable: false,
           },
         });
@@ -131,8 +185,10 @@ if (isDirectEntry) {
     .then((app) => {
       app.listen(port, '0.0.0.0', () => {
         const falReady = Boolean(process.env.FAL_KEY?.trim());
+        const envRodin = process.env.CHARACTER_LAB_ENABLED === 'true';
+        const envRig = process.env.CHARACTER_LAB_RIGGING_ENABLED === 'true';
         console.log(
-          `[RPSN Server] Listening on http://0.0.0.0:${port} (Character Lab FAL_KEY: ${falReady ? 'configured' : 'absent — generation disabled'})`,
+          `[RPSN Server] Listening on http://0.0.0.0:${port} (FAL_KEY: ${falReady ? 'configured' : 'absent'}, Rodin: ${envRodin ? 'armed' : 'locked'}, Rigging: ${envRig ? 'armed' : 'locked'})`,
         );
       });
     })

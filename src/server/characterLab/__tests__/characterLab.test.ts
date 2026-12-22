@@ -1,125 +1,148 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
-import type { Server } from 'node:http';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { after, before, describe, it } from 'node:test';
-import zlib from 'node:zlib';
+import test from 'node:test';
+import { PNG } from 'pngjs';
 import { createServerApp } from '../../../../server.ts';
 import {
-  CHARACTER_LAB_APPROVAL_TOKEN,
-  FAL_RIGGING_CANDIDATE_ENDPOINT,
-  isPrivateCharacterLabRoute,
+  evaluateCommentatorAnimationState,
+  RPSN_ANIMATION_STATES,
+} from '../../../engine/three/characterAnimationDirector.ts';
+import {
+  MESHY_RIGGING_ENDPOINT,
   RODIN_V25_ENDPOINT,
-  type CharacterLabConfigResponse,
-  type CharacterLabJobRecord,
-  type RodinV25Input,
+  type MeshyRiggingInput,
+  type MeshyRiggingOutput,
+  type RodinV25Output,
 } from '../../../shared/characterLabTypes.ts';
 import { inspectGlbBinary } from '../../../shared/glbInspector.ts';
-import { CommentatorAssetManager } from '../assetManager.ts';
-import { CharacterLabAuthManager } from '../auth.ts';
-import { CharacterLabJobStore } from '../jobStore.ts';
-import { UnconfiguredRiggingService } from '../riggingService.ts';
-import type {
-  FalClientAdapter,
-  FalQueueCompletedResult,
-  FalQueueStatusResult,
-  FalQueueSubmitResult,
+import { SqliteCharacterLabStore } from '../durableStore.ts';
+import { validateGlbServer } from '../glbServerValidator.ts';
+import type { MeshyFalAdapter } from '../meshyService.ts';
+import {
+  createSingleAttemptFalFetch,
+  LiveRodinFalAdapter,
+  type FalQueueResultResponse,
+  type FalQueueStatusResponse,
+  type FalQueueSubmitResponse,
+  type RodinFalAdapter,
 } from '../rodinService.ts';
+import {
+  streamValidatedArtifact,
+  TransferSecurityError,
+} from '../security.ts';
+import {
+  FalWebhookVerifier,
+  resolveOptionalFalWebhookUrl,
+  sanitizeDirectWebhookUrl,
+  type FalJwk,
+} from '../webhookVerifier.ts';
 
-// -----------------------------------------------------------------------------
-// DETERMINISTIC BINARY TEST FIXTURE BUILDERS (PNG, JPEG, WebP, GLB 2.0)
-// -----------------------------------------------------------------------------
+// ─────────────────────────────────────────────────────────────────────────────
+// Local deterministic fixture builders (ZERO external network or paid API calls)
+// ─────────────────────────────────────────────────────────────────────────────
 
-function crc32(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    crc ^= buf[i];
-    for (let j = 0; j < 8; j += 1) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+function createValidPngBuffer(width = 256, height = 256): Buffer {
+  const png = new PNG({ width, height });
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const idx = (width * y + x) << 2;
+      png.data[idx] = (x * 3) & 255;
+      png.data[idx + 1] = (y * 5) & 255;
+      png.data[idx + 2] = 180;
+      png.data[idx + 3] = 255;
     }
   }
-  return (crc ^ 0xffffffff) >>> 0;
+  return PNG.sync.write(png);
 }
 
-function pngChunk(type: string, data: Buffer): Buffer {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const typeBuf = Buffer.from(type, 'ascii');
-  const crcBuf = Buffer.alloc(4);
-  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
-  return Buffer.concat([len, typeBuf, data, crcBuf]);
-}
+function buildGlbFromJsonAndBin(
+  gltfJson: Record<string, unknown>,
+  binData: Buffer,
+): Buffer {
+  const jsonBytes = Buffer.from(JSON.stringify(gltfJson), 'utf8');
+  const jsonPad = (4 - (jsonBytes.length % 4)) % 4;
+  const paddedJson = Buffer.concat([
+    jsonBytes,
+    Buffer.alloc(jsonPad, 0x20), // space padding per glTF 2.0 spec
+  ]);
 
-function makeTestPngBuffer(width = 512, height = 512): Buffer {
-  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(width, 0);
-  ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // RGB
-  const rawScanline = Buffer.alloc(1 + 3 * 4, 0x80);
-  const idat = zlib.deflateSync(rawScanline);
+  const binPad = (4 - (binData.length % 4)) % 4;
+  const paddedBin = Buffer.concat([binData, Buffer.alloc(binPad, 0x00)]);
+
+  const totalLength = 12 + 8 + paddedJson.length + 8 + paddedBin.length;
+  const header = Buffer.alloc(12);
+  header.writeUInt32LE(0x46546c67, 0); // "glTF"
+  header.writeUInt32LE(2, 4); // version 2
+  header.writeUInt32LE(totalLength, 8);
+
+  const jsonChunkHdr = Buffer.alloc(8);
+  jsonChunkHdr.writeUInt32LE(paddedJson.length, 0);
+  jsonChunkHdr.writeUInt32LE(0x4e4f534a, 4); // "JSON"
+
+  const binChunkHdr = Buffer.alloc(8);
+  binChunkHdr.writeUInt32LE(paddedBin.length, 0);
+  binChunkHdr.writeUInt32LE(0x004e4942, 4); // "BIN\0"
+
   return Buffer.concat([
-    sig,
-    pngChunk('IHDR', ihdr),
-    pngChunk('IDAT', idat),
-    pngChunk('IEND', Buffer.alloc(0)),
+    header,
+    jsonChunkHdr,
+    paddedJson,
+    binChunkHdr,
+    paddedBin,
   ]);
 }
 
-function makeTestJpegBuffer(width = 512, height = 512): Buffer {
-  // Minimal valid JPEG SOI + SOF0 + EOI
-  const sof0 = Buffer.alloc(11);
-  sof0[0] = 0xff;
-  sof0[1] = 0xc0;
-  sof0.writeUInt16BE(9, 2); // segment length
-  sof0[4] = 8; // precision
-  sof0.writeUInt16BE(height, 5);
-  sof0.writeUInt16BE(width, 7);
-  sof0[9] = 1; // components
-  return Buffer.concat([
-    Buffer.from([0xff, 0xd8]),
-    sof0,
-    Buffer.from([0xff, 0xd9]),
+/**
+ * Generates a 100% Khronos-spec-valid minimal static GLB 2.0 triangle mesh.
+ */
+function createValidStaticGlb(): Buffer {
+  // 3 vertices (vec3 float32 = 36 bytes) + 3 indices (uint16 = 6 bytes, padded to 8)
+  const positions = new Float32Array([
+    0.0, 0.0, 0.0,
+    0.6, 0.0, 0.0,
+    0.3, 1.7, 0.0,
   ]);
-}
+  const indices = new Uint16Array([0, 1, 2]);
+  const posBuf = Buffer.from(positions.buffer);
+  const idxBuf = Buffer.from(indices.buffer);
+  const bin = Buffer.concat([posBuf, idxBuf, Buffer.alloc(2)]);
 
-function makeTestWebpBuffer(width = 512, height = 512): Buffer {
-  // Minimal VP8X WebP header
-  const buf = Buffer.alloc(30);
-  buf.write('RIFF', 0, 'ascii');
-  buf.writeUInt32LE(22, 4);
-  buf.write('WEBP', 8, 'ascii');
-  buf.write('VP8X', 12, 'ascii');
-  buf.writeUInt32LE(10, 16);
-  const wMinus1 = width - 1;
-  const hMinus1 = height - 1;
-  buf[24] = wMinus1 & 0xff;
-  buf[25] = (wMinus1 >> 8) & 0xff;
-  buf[26] = (wMinus1 >> 16) & 0xff;
-  buf[27] = hMinus1 & 0xff;
-  buf[28] = (hMinus1 >> 8) & 0xff;
-  buf[29] = (hMinus1 >> 16) & 0xff;
-  return buf;
-}
-
-function makeTestGlbBuffer(options?: {
-  hasSkin?: boolean;
-  hasAnimation?: boolean;
-  hasMorphTargets?: boolean;
-}): Buffer {
-  // 1 triangle (3 vertices)
-  const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1.75, 0]);
-  const binChunkData = Buffer.from(positions.buffer);
-  const binPaddedLen = Math.ceil(binChunkData.length / 4) * 4;
-  const binPadded = Buffer.alloc(binPaddedLen);
-  binChunkData.copy(binPadded);
-
-  const gltfJson: Record<string, unknown> = {
-    asset: { version: '2.0', generator: 'RPSNCharacterLabTest' },
-    buffers: [{ byteLength: binPaddedLen }],
-    bufferViews: [{ buffer: 0, byteOffset: 0, byteLength: positions.byteLength }],
+  const json = {
+    asset: { version: '2.0', generator: 'rpsn-test-fixture' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ name: 'CommentatorMesh', mesh: 0 }],
+    meshes: [
+      {
+        name: 'StaticBody',
+        primitives: [
+          {
+            attributes: { POSITION: 0 },
+            indices: 1,
+            material: 0,
+          },
+        ],
+      },
+    ],
+    materials: [
+      {
+        name: 'BroadcastSuitPBR',
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.2, 0.4, 0.8, 1.0],
+          metallicFactor: 0.1,
+          roughnessFactor: 0.65,
+        },
+      },
+    ],
+    buffers: [{ byteLength: bin.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
+      { buffer: 0, byteOffset: 36, byteLength: 6, target: 34963 },
+    ],
     accessors: [
       {
         bufferView: 0,
@@ -127,1078 +150,1818 @@ function makeTestGlbBuffer(options?: {
         count: 3,
         type: 'VEC3',
         min: [0, 0, 0],
-        max: [1, 1.75, 0],
+        max: [0.6, 1.7, 0],
+      },
+      {
+        bufferView: 1,
+        componentType: 5123,
+        count: 3,
+        type: 'SCALAR',
+        min: [0],
+        max: [2],
+      },
+    ],
+  };
+
+  return buildGlbFromJsonAndBin(json, bin);
+}
+
+/**
+ * Generates a 100% Khronos-spec-valid skinned + animated humanoid GLB 2.0 fixture.
+ */
+function createValidRiggedAnimatedGlb(): Buffer {
+  // 0: POSITION (3 * vec3 f32 = 36B)
+  const positions = new Float32Array([
+    -0.3, 0.0, 0.0,
+     0.3, 0.0, 0.0,
+     0.0, 1.7, 0.0,
+  ]);
+  // 1: JOINTS_0 (3 * vec4 uint8 = 12B)
+  const joints = new Uint8Array([
+    0, 0, 0, 0,
+    0, 0, 0, 0,
+    1, 0, 0, 0,
+  ]);
+  // 2: WEIGHTS_0 (3 * vec4 f32 = 48B)
+  const weights = new Float32Array([
+    1, 0, 0, 0,
+    1, 0, 0, 0,
+    1, 0, 0, 0,
+  ]);
+  // 3: INDICES (3 * uint16 = 6B + 2B pad = 8B)
+  const indices = new Uint16Array([0, 1, 2]);
+  // 4: InverseBindMatrices (2 * mat4 f32 = 128B)
+  const ibm = new Float32Array([
+    1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1,
+    1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, -1, 0, 1,
+  ]);
+  // 5: Anim keyframe times (2 * f32 = 8B)
+  const times = new Float32Array([0.0, 1.5]);
+  // 6: Anim keyframe rotations (2 * vec4 f32 = 32B)
+  const rots = new Float32Array([
+    0, 0, 0, 1,
+    0, 0.1, 0, 0.9949874,
+  ]);
+
+  const bin = Buffer.concat([
+    Buffer.from(positions.buffer), // offset 0, len 36
+    Buffer.from(joints.buffer), // offset 36, len 12
+    Buffer.from(weights.buffer), // offset 48, len 48
+    Buffer.from(indices.buffer), // offset 96, len 6
+    Buffer.alloc(2), // pad to 104
+    Buffer.from(ibm.buffer), // offset 104, len 128
+    Buffer.from(times.buffer), // offset 232, len 8
+    Buffer.from(rots.buffer), // offset 240, len 32 -> total 272
+  ]);
+
+  const json = {
+    asset: { version: '2.0', generator: 'rpsn-rigged-fixture' },
+    scene: 0,
+    scenes: [{ nodes: [0, 1] }],
+    nodes: [
+      { name: 'SkinnedBody', mesh: 0, skin: 0 },
+      { name: 'Spine', children: [2] },
+      { name: 'Head', translation: [0, 1.0, 0] },
+    ],
+    skins: [
+      {
+        name: 'HumanoidRig',
+        inverseBindMatrices: 4,
+        joints: [1, 2],
+      },
+    ],
+    animations: [
+      {
+        name: 'Idle_Broadcast',
+        channels: [
+          { sampler: 0, target: { node: 2, path: 'rotation' } },
+        ],
+        samplers: [
+          { input: 5, interpolation: 'LINEAR', output: 6 },
+        ],
+      },
+    ],
+    meshes: [
+      {
+        name: 'RiggedCharacter',
+        primitives: [
+          {
+            attributes: { POSITION: 0, JOINTS_0: 1, WEIGHTS_0: 2 },
+            indices: 3,
+            material: 0,
+          },
+        ],
       },
     ],
     materials: [
       {
-        name: 'CommentatorSuitPBR',
-        pbrMetallicRoughness: { metallicFactor: 0.1, roughnessFactor: 0.65 },
-      },
-    ],
-    textures: [{ source: 0 }],
-    meshes: [
-      {
-        name: 'CommentatorBody',
-        primitives: [
-          {
-            attributes: { POSITION: 0 },
-            material: 0,
-            ...(options?.hasMorphTargets ? { targets: [{ POSITION: 0 }] } : {}),
-          },
-        ],
-      },
-    ],
-    nodes: [
-      { name: 'Root', mesh: 0, ...(options?.hasSkin ? { skin: 0 } : {}) },
-      { name: 'SpineBone' },
-      { name: 'HeadBone' },
-    ],
-    scenes: [{ nodes: [0] }],
-    scene: 0,
-    ...(options?.hasSkin ? { skins: [{ name: 'Armature', joints: [1, 2] }] } : {}),
-    ...(options?.hasAnimation
-      ? { animations: [{ name: 'BoothIdleTalk', channels: [], samplers: [] }] }
-      : {}),
-  };
-
-  const rawJson = Buffer.from(JSON.stringify(gltfJson), 'utf8');
-  const jsonPaddedLen = Math.ceil(rawJson.length / 4) * 4;
-  const jsonPadded = Buffer.alloc(jsonPaddedLen, 0x20); // space padding per glTF 2.0 spec
-  rawJson.copy(jsonPadded);
-
-  const totalLength = 12 + 8 + jsonPaddedLen + 8 + binPaddedLen;
-  const out = Buffer.alloc(totalLength);
-  out.writeUInt32LE(0x46546c67, 0); // "glTF"
-  out.writeUInt32LE(2, 4); // version 2
-  out.writeUInt32LE(totalLength, 8);
-
-  out.writeUInt32LE(jsonPaddedLen, 12);
-  out.writeUInt32LE(0x4e4f534a, 16); // "JSON"
-  jsonPadded.copy(out, 20);
-
-  const binHeaderOffset = 20 + jsonPaddedLen;
-  out.writeUInt32LE(binPaddedLen, binHeaderOffset);
-  out.writeUInt32LE(0x004e4942, binHeaderOffset + 4); // "BIN\0"
-  binPadded.copy(out, binHeaderOffset + 8);
-
-  return out;
-}
-
-function buildMultipartBody(params: {
-  boundary: string;
-  commentatorId: string;
-  fileName: string;
-  mimeType: string;
-  fileBuffer: Buffer;
-}): Uint8Array<ArrayBuffer> {
-  const head = Buffer.from(
-    `--${params.boundary}\r\n` +
-      `Content-Disposition: form-data; name="commentatorId"\r\n\r\n` +
-      `${params.commentatorId}\r\n` +
-      `--${params.boundary}\r\n` +
-      `Content-Disposition: form-data; name="file"; filename="${params.fileName}"\r\n` +
-      `Content-Type: ${params.mimeType}\r\n\r\n`,
-    'utf8',
-  );
-  const tail = Buffer.from(`\r\n--${params.boundary}--\r\n`, 'utf8');
-  return new Uint8Array(Buffer.concat([head, params.fileBuffer, tail]));
-}
-
-function makeValidInput(urls: string[], overrides?: Partial<RodinV25Input>): RodinV25Input {
-  return {
-    image_urls: urls,
-    prompt: 'Stylized futuristic play-by-play commentator in broadcast blazer.',
-    tier: 'Gen-2.5-High',
-    geometry_file_format: 'glb',
-    material: 'PBR',
-    quality_mesh_option: '20K Triangle',
-    TAPose: true,
-    texture_delight: true,
-    enable_creative_mode: false,
-    hd_texture: false,
-    preview_render: false,
-    enable_safety_checker: true,
-    seed: 1234,
-    ...overrides,
-  };
-}
-
-// -----------------------------------------------------------------------------
-// AUTOMATED TEST SUITE (100% MOCKED FAL — ZERO PAID API CALLS)
-// -----------------------------------------------------------------------------
-
-describe('RPSN 3D Character Lab — Server, Security, Queue & GLB Suite', () => {
-  let tmpDir: string;
-  let dataDir: string;
-  let publicDir: string;
-  let server: Server;
-  let baseUrl: string;
-
-  // Mutable mock controls
-  let mockFalConfigured = true;
-  let mockDailyLimit = 3;
-  let mockEnvPasscode: string | undefined = undefined;
-  let submitCallCount = 0;
-  let uploadCounter = 0;
-  let submitBehavior: () => Promise<FalQueueSubmitResult> = async () => ({
-    request_id: `req_mock_${++submitCallCount}`,
-  });
-  const statusByReqId = new Map<string, FalQueueStatusResult>();
-  const resultByReqId = new Map<string, FalQueueCompletedResult>();
-  const artifactPayloads = new Map<
-    string,
-    { status: number; contentType: string; buffer: Buffer }
-  >();
-
-  let authManager: CharacterLabAuthManager;
-  let jobStore: CharacterLabJobStore;
-  let assetManager: CommentatorAssetManager;
-
-  const FAKE_SECRET_KEY =
-    '11111111-2222-3333-4444-555555555555:super_secret_fal_credential_value';
-
-  before(async () => {
-    process.env.FAL_KEY = FAKE_SECRET_KEY;
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rpsn-charlab-test-'));
-    dataDir = path.join(tmpDir, '.data');
-    publicDir = path.join(tmpDir, 'public');
-    fs.mkdirSync(dataDir, { recursive: true });
-    fs.mkdirSync(publicDir, { recursive: true });
-
-    const mockFalAdapter: FalClientAdapter = {
-      isConfigured: () => mockFalConfigured,
-      uploadStorageFile: async (_buf, _mime, fileName) => {
-        uploadCounter += 1;
-        return `https://v3.fal.media/files/mock/upl_${uploadCounter}_${encodeURIComponent(fileName)}`;
-      },
-      submitQueueJob: async () => submitBehavior(),
-      getQueueStatus: async (requestId) => {
-        const st = statusByReqId.get(requestId);
-        if (!st) {
-          return {
-            status: 'IN_QUEUE',
-            request_id: requestId,
-            queue_position: 2,
-            logs: [{ message: 'Queued on Rodin v2.5 cluster' }],
-          };
-        }
-        return st;
-      },
-      getQueueResult: async (requestId) => {
-        const res = resultByReqId.get(requestId);
-        if (!res) {
-          throw Object.assign(new Error('Result not ready'), { status: 400 });
-        }
-        return res;
-      },
-    };
-
-    authManager = new CharacterLabAuthManager({
-      dataDir,
-      getEnvPasscode: () => mockEnvPasscode,
-    });
-    jobStore = new CharacterLabJobStore({
-      dataDir,
-      initialMasterEnabled: false, // Cost control: disabled by default!
-      getDailyLimit: () => mockDailyLimit,
-    });
-    assetManager = new CommentatorAssetManager({
-      publicDir,
-      fetcher: {
-        fetchBytes: async (url) => {
-          const found = artifactPayloads.get(url);
-          if (!found) {
-            return {
-              status: 404,
-              contentType: 'text/plain',
-              buffer: Buffer.from('Expired'),
-            };
-          }
-          return found;
+        name: 'RiggedPBR',
+        pbrMetallicRoughness: {
+          baseColorFactor: [0.3, 0.5, 0.9, 1.0],
+          metallicFactor: 0.15,
+          roughnessFactor: 0.6,
         },
       },
-    });
-
-    const app = await createServerApp({
-      mode: 'api_only',
-      characterLabDeps: {
-        auth: authManager,
-        jobStore,
-        assetManager,
-        fal: mockFalAdapter,
-        minPollIntervalMs: 0,
+    ],
+    buffers: [{ byteLength: bin.length }],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 36, target: 34962 },
+      { buffer: 0, byteOffset: 36, byteLength: 12, target: 34962 },
+      { buffer: 0, byteOffset: 48, byteLength: 48, target: 34962 },
+      { buffer: 0, byteOffset: 96, byteLength: 6, target: 34963 },
+      { buffer: 0, byteOffset: 104, byteLength: 128 },
+      { buffer: 0, byteOffset: 232, byteLength: 8 },
+      { buffer: 0, byteOffset: 240, byteLength: 32 },
+    ],
+    accessors: [
+      {
+        bufferView: 0,
+        componentType: 5126,
+        count: 3,
+        type: 'VEC3',
+        min: [-0.3, 0, 0],
+        max: [0.3, 1.7, 0],
       },
-    });
+      {
+        bufferView: 1,
+        componentType: 5121,
+        count: 3,
+        type: 'VEC4',
+      },
+      {
+        bufferView: 2,
+        componentType: 5126,
+        count: 3,
+        type: 'VEC4',
+      },
+      {
+        bufferView: 3,
+        componentType: 5123,
+        count: 3,
+        type: 'SCALAR',
+        min: [0],
+        max: [2],
+      },
+      {
+        bufferView: 4,
+        componentType: 5126,
+        count: 2,
+        type: 'MAT4',
+      },
+      {
+        bufferView: 5,
+        componentType: 5126,
+        count: 2,
+        type: 'SCALAR',
+        min: [0.0],
+        max: [1.5],
+      },
+      {
+        bufferView: 6,
+        componentType: 5126,
+        count: 2,
+        type: 'VEC4',
+      },
+    ],
+  };
 
-    await new Promise<void>((resolve) => {
-      server = app.listen(0, '127.0.0.1', () => {
-        const addr = server.address();
-        const port = typeof addr === 'object' && addr ? addr.port : 0;
-        baseUrl = `http://127.0.0.1:${port}`;
-        resolve();
-      });
-    });
+  return buildGlbFromJsonAndBin(json, bin);
+}
+
+async function startTestServer(
+  options: Parameters<typeof createServerApp>[0] = {},
+): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const app = await createServerApp({ ...options, mode: 'api_only' });
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+function makeTempWorkspace(): {
+  root: string;
+  dataDir: string;
+  publicAssetsDir: string;
+  cleanup: () => void;
+} {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rpsn-charlab-v2-'));
+  const dataDir = path.join(root, 'data');
+  const publicAssetsDir = path.join(root, 'public-assets');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(publicAssetsDir, { recursive: true });
+  return {
+    root,
+    dataDir,
+    publicAssetsDir,
+    cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+function createMultipartPngPayload(
+  commentatorId: string,
+  pngBuffer: Buffer,
+  fileName = 'vance_front.png',
+): { body: Uint8Array<ArrayBuffer>; contentType: string } {
+  const boundary = '----RpsnV2TestBoundary98765';
+  const head = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="commentatorId"\r\n\r\n` +
+      `${commentatorId}\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${fileName}"\r\n` +
+      `Content-Type: image/png\r\n\r\n`,
+    'utf8',
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+  const combined = Buffer.concat([head, pngBuffer, tail]);
+  const copy = new Uint8Array(new ArrayBuffer(combined.length));
+  copy.set(combined);
+  return {
+    body: copy,
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TESTS 1–3: Production Authentication Hardening
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('1 & 2. Production locks Character Lab when passcode missing, disables bootstrap claiming, and keeps public broadcast operational', async () => {
+  const ws = makeTempWorkspace();
+  const srv = await startTestServer({
+    characterLabDeps: {
+      dataDir: ws.dataDir,
+      publicAssetsDir: ws.publicAssetsDir,
+      getNodeEnv: () => 'production',
+      getEnvPasscode: () => undefined,
+      getAllowLocalBootstrap: () => true, // even if mistakenly set, ignored in prod!
+      getFalKey: () => undefined,
+    },
   });
 
-  after(async () => {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    delete process.env.FAL_KEY;
-  });
+  try {
+    // Public broadcast & health endpoints remain 100% operational
+    const health = await fetch(`${srv.baseUrl}/healthz`);
+    assert.equal(health.status, 200);
+    const healthJson = (await health.json()) as { ok: boolean };
+    assert.equal(healthJson.ok, true);
 
-  let operatorAToken = '';
-  let operatorBToken = '';
-  let uploadedPngUrl = '';
+    const pubAssets = await fetch(
+      `${srv.baseUrl}/api/broadcast/commentator-assets`,
+    );
+    assert.equal(pubAssets.status, 200);
+    const pubJson = (await pubAssets.json()) as {
+      liveImportedCommentatorsEnabled: boolean;
+      commentators: Record<string, unknown>;
+    };
+    assert.equal(pubJson.liveImportedCommentatorsEnabled, false);
+    assert.deepEqual(pubJson.commentators, {});
 
-  // ---------------------------------------------------------------------------
-  // TEST 2: UNAUTHORIZED ACCESS & BOOTSTRAP OPERATOR CLAIM LOCKING
-  // ---------------------------------------------------------------------------
-  it('blocks unauthenticated access to all private Character Lab routes and locks bootstrap claim after first operator', async () => {
-    for (const route of [
-      '/api/character-lab/config',
-      '/api/character-lab/jobs',
-      '/api/character-lab/jobs/nonexistent',
-      '/api/character-lab/jobs/nonexistent/result',
-    ]) {
-      const res = await fetch(`${baseUrl}${route}`);
-      assert.equal(res.status, 401, `Expected 401 on GET ${route}`);
-    }
+    // Character Lab auth status reports locked & bootstrap disabled
+    const authStatus = await fetch(`${srv.baseUrl}/api/character-lab/auth/status`);
+    assert.equal(authStatus.status, 200);
+    assert.match(authStatus.headers.get('cache-control') ?? '', /no-store/);
+    const stJson = (await authStatus.json()) as {
+      locked: boolean;
+      canBootstrapClaim: boolean;
+    };
+    assert.equal(stJson.locked, true);
+    assert.equal(stJson.canBootstrapClaim, false);
 
-    const genUnauth = await fetch(`${baseUrl}/api/character-lab/generate`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    assert.equal(genUnauth.status, 401);
-
-    // First-run bootstrap claim succeeds once
-    const claimRes = await fetch(`${baseUrl}/api/character-lab/auth/claim`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        operatorId: 'operator_alpha',
-        passcode: 'AlphaSecurePass#2026',
-      }),
-    });
-    assert.equal(claimRes.status, 201);
-    const claimJson = (await claimRes.json()) as { token: string; operatorId: string };
-    assert.equal(claimJson.operatorId, 'operator_alpha');
-    assert.ok(claimJson.token.length >= 64);
-    operatorAToken = claimJson.token;
-
-    // Second claim attempt is permanently locked (403)
-    const secondClaim = await fetch(`${baseUrl}/api/character-lab/auth/claim`, {
+    // Bootstrap claim MUST be rejected in production
+    const claim = await fetch(`${srv.baseUrl}/api/character-lab/auth/claim`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         operatorId: 'attacker',
-        passcode: 'AttackerPass#9999',
+        passcode: 'attacker-passcode-123',
       }),
     });
-    assert.equal(secondClaim.status, 403);
+    assert.equal(claim.status, 403);
 
-    // Wrong passcode login rejected (401)
-    const badLogin = await fetch(`${baseUrl}/api/character-lab/auth/login`, {
+    // Protected route fails closed (503 CHARACTER_LAB_LOCKED)
+    const cfg = await fetch(`${srv.baseUrl}/api/character-lab/config`);
+    assert.equal(cfg.status, 503);
+  } finally {
+    await srv.close();
+    ws.cleanup();
+  }
+});
+
+test('3. Canonical server operator identity cannot be spoofed by caller-supplied operatorId', async () => {
+  const ws = makeTempWorkspace();
+  const srv = await startTestServer({
+    characterLabDeps: {
+      dataDir: ws.dataDir,
+      publicAssetsDir: ws.publicAssetsDir,
+      getNodeEnv: () => 'production',
+      getEnvPasscode: () => 'super-secret-prod-passcode',
+    },
+  });
+
+  try {
+    const loginRes = await fetch(`${srv.baseUrl}/api/character-lab/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        operatorId: 'operator_alpha',
-        passcode: 'wrong_passcode',
+        operatorId: 'spoofed_identity',
+        passcode: 'super-secret-prod-passcode',
       }),
     });
-    assert.equal(badLogin.status, 401);
+    assert.equal(loginRes.status, 200);
+    const data = (await loginRes.json()) as { token: string; operatorId: string };
+    assert.equal(data.operatorId, 'operator_admin');
+    assert.ok(data.token.length >= 64);
 
-    // Issue a separate operatorB session directly to test server-side job ownership isolation
-    operatorBToken = authManager.issueSession('operator_bravo').token;
+    // Revoke all sessions works and immediately invalidates bearer token
+    const revokeRes = await fetch(
+      `${srv.baseUrl}/api/character-lab/auth/revoke-all`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${data.token}` },
+      },
+    );
+    assert.equal(revokeRes.status, 200);
+
+    const afterRevoke = await fetch(`${srv.baseUrl}/api/character-lab/config`, {
+      headers: { Authorization: `Bearer ${data.token}` },
+    });
+    assert.equal(afterRevoke.status, 401);
+  } finally {
+    await srv.close();
+    ws.cleanup();
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TESTS 4–7 & 19: Non-overridable Env Gates, Single-Use Approvals, Concurrency,
+// Ephemeral Storage Fail-Closed & Corrupt SQLite Fail-Closed
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('4 & 19. Non-overridable env gates and ephemeral storage block paid calls', async () => {
+  const ws = makeTempWorkspace();
+  const srv = await startTestServer({
+    characterLabDeps: {
+      dataDir: ws.dataDir,
+      publicAssetsDir: ws.publicAssetsDir,
+      getNodeEnv: () => 'production',
+      getEnvPasscode: () => 'test-passcode-999',
+      getFalKey: () => '11111111-1111-1111-1111-111111111111:secretkey123456',
+      getEnvRodinEnabled: () => false,
+      getEnvRiggingEnabled: () => false,
+      getStorageDurable: () => false,
+    },
   });
 
-  // ---------------------------------------------------------------------------
-  // TEST 1: MISSING API KEY DISABLES UPLOADS & GENERATION CLEANLY
-  // ---------------------------------------------------------------------------
-  it('disables uploads and generation cleanly when FAL_KEY is missing on the server', async () => {
-    mockFalConfigured = false;
+  try {
+    const { token } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'test-passcode-999' }),
+      })
+    ).json()) as { token: string };
+
+    // Attempting to override env gate via UI/API MUST fail with 403
+    const overrideRes = await fetch(
+      `${srv.baseUrl}/api/character-lab/config/cost-controls`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          generationMasterEnabled: true,
+          envRodinEnabled: true,
+          envRiggingEnabled: true,
+        }),
+      },
+    );
+    assert.equal(overrideRes.status, 403);
+
+    const cfg = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/config`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as {
+      canGenerate: boolean;
+      canRig: boolean;
+      storageDurable: boolean;
+      envRodinEnabled: boolean;
+    };
+    assert.equal(cfg.canGenerate, false);
+    assert.equal(cfg.canRig, false);
+    assert.equal(cfg.storageDurable, false);
+    assert.equal(cfg.envRodinEnabled, false);
+  } finally {
+    await srv.close();
+    ws.cleanup();
+  }
+});
+
+test('5 & 6. Single-use approval rejects reuse & modified input; concurrent submissions cannot exceed daily quota or USD budget', async () => {
+  const ws = makeTempWorkspace();
+  let submitCalls = 0;
+
+  const mockRodin: RodinFalAdapter = {
+    async uploadImage() {
+      return 'https://v3.fal.media/files/test/vance_ref.png';
+    },
+    async submitQueue() {
+      submitCalls += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return { request_id: `req_rodin_${submitCalls}` };
+    },
+    async getQueueStatus() {
+      return { status: 'IN_QUEUE', queue_position: 1, logs: [] };
+    },
+    async getQueueResult() {
+      throw new Error('not called');
+    },
+  };
+
+  const srv = await startTestServer({
+    characterLabDeps: {
+      dataDir: ws.dataDir,
+      publicAssetsDir: ws.publicAssetsDir,
+      getNodeEnv: () => 'development',
+      getEnvPasscode: () => 'test-passcode-999',
+      getFalKey: () => '11111111-1111-1111-1111-111111111111:secretkey123456',
+      getEnvRodinEnabled: () => true,
+      getStorageDurable: () => true,
+      getRodinDailyLimit: () => 1,
+      getDailyBudgetUsd: () => 2.0,
+      rodinAdapter: mockRodin,
+    },
+  });
+
+  try {
+    const { token } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'test-passcode-999' }),
+      })
+    ).json()) as { token: string };
+
+    // Upload valid PNG for vance and mara
+    const pngBuf = createValidPngBuffer(256, 256);
+    const mpVance = createMultipartPngPayload('vance', pngBuf);
+    const upVance = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/upload`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': mpVance.contentType,
+        },
+        body: mpVance.body,
+      })
+    ).json()) as { upload: { uploadId: string } };
+
+    const mpMara = createMultipartPngPayload('mara', pngBuf, 'mara_front.png');
+    const upMara = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/upload`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': mpMara.contentType,
+        },
+        body: mpMara.body,
+      })
+    ).json()) as { upload: { uploadId: string } };
+
+    // Request approval for vance
+    const aprVance = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/approvals`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          endpoint: RODIN_V25_ENDPOINT,
+          commentatorId: 'vance',
+          uploadIds: [upVance.upload.uploadId],
+          settings: { tier: 'Gen-2.5-High', quality_mesh_option: '20K Triangle' },
+        }),
+      })
+    ).json()) as { approval: { approvalId: string } };
+
+    // Modified input against issued approval MUST be rejected
+    const modifiedRes = await fetch(`${srv.baseUrl}/api/character-lab/generate`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        approvalId: aprVance.approval.approvalId,
+        commentatorId: 'vance',
+        uploadIds: [upVance.upload.uploadId],
+        settings: { tier: 'Gen-2.5-Medium', quality_mesh_option: '20K Triangle' },
+      }),
+    });
+    assert.equal(modifiedRes.status, 400);
+
+    // Issue second approval for mara, then fire 3 concurrent submissions (2 with vance approval + 1 with mara approval)
+    // Daily limit = 1 -> EXACTLY ONE submission may succeed!
+    const aprMara = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/approvals`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          endpoint: RODIN_V25_ENDPOINT,
+          commentatorId: 'mara',
+          uploadIds: [upMara.upload.uploadId],
+          settings: { tier: 'Gen-2.5-High', quality_mesh_option: '20K Triangle' },
+        }),
+      })
+    ).json()) as { approval: { approvalId: string } };
+
+    const results = await Promise.all([
+      fetch(`${srv.baseUrl}/api/character-lab/generate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          approvalId: aprVance.approval.approvalId,
+          commentatorId: 'vance',
+          uploadIds: [upVance.upload.uploadId],
+          settings: { tier: 'Gen-2.5-High', quality_mesh_option: '20K Triangle' },
+        }),
+      }),
+      fetch(`${srv.baseUrl}/api/character-lab/generate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          approvalId: aprVance.approval.approvalId,
+          commentatorId: 'vance',
+          uploadIds: [upVance.upload.uploadId],
+          settings: { tier: 'Gen-2.5-High', quality_mesh_option: '20K Triangle' },
+        }),
+      }),
+      fetch(`${srv.baseUrl}/api/character-lab/generate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          approvalId: aprMara.approval.approvalId,
+          commentatorId: 'mara',
+          uploadIds: [upMara.upload.uploadId],
+          settings: { tier: 'Gen-2.5-High', quality_mesh_option: '20K Triangle' },
+        }),
+      }),
+    ]);
+
+    const accepted = results.filter((r) => r.status === 202);
+    const rejected = results.filter((r) => r.status !== 202);
+    assert.equal(accepted.length, 1);
+    assert.equal(rejected.length, 2);
+    assert.equal(submitCalls, 1);
+  } finally {
+    await srv.close();
+    ws.cleanup();
+  }
+});
+
+test('7. Corrupted SQLite persistence store fails closed without wiping file', () => {
+  const ws = makeTempWorkspace();
+  try {
+    const corruptPath = path.join(ws.dataDir, 'character-lab.sqlite');
+    const garbage = Buffer.from('CORRUPT_SQLITE_BINARY_PAYLOAD_DO_NOT_WIPE');
+    fs.writeFileSync(corruptPath, garbage);
+
+    const store = new SqliteCharacterLabStore(ws.dataDir);
+    assert.equal(store.isHealthy(), false);
+    assert.ok(store.getStoreError());
+    // File must remain intact (never silently reset)
+    assert.deepEqual(fs.readFileSync(corruptPath), garbage);
+    store.close();
+  } finally {
+    ws.cleanup();
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TEST 8: SDK Single-Attempt Retry Guard on Billable POST
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('8. Single-attempt SDK transport guard prevents @fal-ai/client from retrying billable queue.submit() on HTTP 502 or network reset', async () => {
+  let networkPosts = 0;
+  const failingFetch: typeof fetch = async () => {
+    networkPosts += 1;
+    return new Response('Bad Gateway', { status: 502 });
+  };
+
+  const liveAdapter = new LiveRodinFalAdapter(
+    () => '11111111-1111-1111-1111-111111111111:secretkey123456',
+    failingFetch,
+  );
+
+  await assert.rejects(
+    () =>
+      liveAdapter.submitQueue({
+        image_urls: ['https://v3.fal.media/files/test/ref.png'],
+        tier: 'Gen-2.5-High',
+        geometry_file_format: 'glb',
+        material: 'PBR',
+        quality_mesh_option: '20K Triangle',
+        TAPose: true,
+        texture_delight: true,
+        enable_creative_mode: false,
+        hd_texture: false,
+        preview_render: true,
+        enable_safety_checker: true,
+      }),
+    /502|AbortError|single-attempt/i,
+  );
+
+  // Even though @fal-ai/client defaults to maxRetries=3 for 502, ONLY 1 POST was ever sent!
+  assert.equal(networkPosts, 1);
+
+  // Also test transport reset (ECONNRESET) direct wrapper
+  let resetCalls = 0;
+  const guarded = createSingleAttemptFalFetch(async () => {
+    resetCalls += 1;
+    throw new Error('ECONNRESET');
+  });
+  await assert.rejects(() => guarded.fetch('https://queue.fal.run/test'));
+  await assert.rejects(
+    () => guarded.fetch('https://queue.fal.run/test'),
+    (err: Error) => err.name === 'AbortError',
+  );
+  assert.equal(resetCalls, 1);
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TESTS 9, 10, 11: Restart Recovery, Completion Error Fields, Reconciliation
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('9, 10 & 11. Restart recovers SUBMITTING -> SUBMISSION_UNKNOWN; completion error classified FAILED; reconciliation verifies request_id & audits not-enqueued', async () => {
+  const ws = makeTempWorkspace();
+  try {
+    // Seed a SUBMITTING job directly in SQLite, then close & reopen store to simulate restart
+    const store1 = new SqliteCharacterLabStore(ws.dataDir);
+    const apr = store1.issueApproval({
+      operatorId: 'operator_admin',
+      endpoint: RODIN_V25_ENDPOINT,
+      commentatorId: 'vance',
+      inputFingerprint: 'fp_restart_test',
+      sourceAssetHash: 'hash_restart_test',
+      quotedCostUsd: 0.4,
+    });
+    const res = store1.reserveAndCreateJob({
+      approvalId: apr.approvalId,
+      operatorId: 'operator_admin',
+      endpoint: RODIN_V25_ENDPOINT,
+      commentatorId: 'vance',
+      inputFingerprint: 'fp_restart_test',
+      sourceAssetHash: 'hash_restart_test',
+      quotedCostUsd: 0.4,
+      rodinDailyLimit: 2,
+      riggingDailyLimit: 2,
+      dailyBudgetUsd: 2.0,
+      jobFactory: (now) => ({
+        id: 'job_restart_001',
+        ownerId: 'operator_admin',
+        commentatorId: 'vance',
+        commentatorName: 'Vance Sterling',
+        endpoint: RODIN_V25_ENDPOINT,
+        state: 'SUBMITTING',
+        requestId: null,
+        statusUrl: null,
+        responseUrl: null,
+        approvalId: apr.approvalId,
+        parentJobId: null,
+        sourceAssetVersion: null,
+        sourceAssetHash: 'hash_restart_test',
+        inputFingerprint: 'fp_restart_test',
+        input: {
+          image_urls: ['https://v3.fal.media/files/test/ref.png'],
+          tier: 'Gen-2.5-High',
+          geometry_file_format: 'glb',
+          material: 'PBR',
+          quality_mesh_option: '20K Triangle',
+          TAPose: true,
+          texture_delight: true,
+          enable_creative_mode: false,
+          hd_texture: false,
+          preview_render: true,
+          enable_safety_checker: true,
+        },
+        referenceUploads: [],
+        quotedCostUsd: 0.4,
+        reservedCostUsd: 0.4,
+        estimatedCostUsd: 0.4,
+        pricingVerified: true,
+        operatorApprovedAt: now,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: null,
+        queuePosition: null,
+        pollCount: 0,
+        nextPollAfter: 0,
+        staleDetectedAt: null,
+        logs: [],
+        auditTrail: [],
+        result: null,
+        cachedArtifacts: [],
+        approvedAssetVersion: null,
+        error: null,
+      }),
+    });
+    assert.equal(res.ok, true);
+    store1.close();
+
+    // Reopen via fresh server -> job must automatically recover as SUBMISSION_UNKNOWN
+    const mockRodin: RodinFalAdapter = {
+      async uploadImage() {
+        return 'https://v3.fal.media/files/test/ref.png';
+      },
+      async submitQueue() {
+        throw new Error('must never auto-resubmit');
+      },
+      async getQueueStatus(requestId): Promise<FalQueueStatusResponse> {
+        if (requestId === 'valid_err_req_9999') {
+          return {
+            status: 'COMPLETED',
+            error: 'Safety checker flagged input',
+            error_type: 'content_policy_violation',
+            logs: [],
+          };
+        }
+        throw Object.assign(new Error('Request not found'), { status: 404 });
+      },
+      async getQueueResult(): Promise<FalQueueResultResponse<RodinV25Output>> {
+        throw new Error('not called when error present');
+      },
+    };
+
+    const srv = await startTestServer({
+      characterLabDeps: {
+        dataDir: ws.dataDir,
+        publicAssetsDir: ws.publicAssetsDir,
+        getEnvPasscode: () => 'test-passcode-999',
+        getFalKey: () => '11111111-1111-1111-1111-111111111111:secretkey123456',
+        rodinAdapter: mockRodin,
+      },
+    });
+
     try {
-      const cfgRes = await fetch(`${baseUrl}/api/character-lab/config`, {
-        headers: { Authorization: `Bearer ${operatorAToken}` },
-      });
-      assert.equal(cfgRes.status, 200);
-      const cfg = (await cfgRes.json()) as CharacterLabConfigResponse;
-      assert.equal(cfg.endpoint, RODIN_V25_ENDPOINT);
-      assert.equal(cfg.falKeyConfigured, false);
-      assert.equal(cfg.canGenerate, false);
-      assert.match(cfg.disabledReason ?? '', /FAL_KEY/);
+      const { token } = (await (
+        await fetch(`${srv.baseUrl}/api/character-lab/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passcode: 'test-passcode-999' }),
+        })
+      ).json()) as { token: string };
 
-      const boundary = '----TestBoundaryMissingKey';
-      const body = buildMultipartBody({
-        boundary,
-        commentatorId: 'vance',
-        fileName: 'vance_front.png',
-        mimeType: 'image/png',
-        fileBuffer: makeTestPngBuffer(512, 512),
-      });
-      const uplRes = await fetch(`${baseUrl}/api/character-lab/upload`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        },
-        body,
-      });
-      assert.equal(uplRes.status, 503);
-      const uplErr = (await uplRes.json()) as { error: { code: string } };
-      assert.equal(uplErr.error.code, 'MISSING_FAL_KEY');
+      const recovered = (await (
+        await fetch(`${srv.baseUrl}/api/character-lab/jobs/job_restart_001`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+      ).json()) as { job: { state: string } };
+      assert.equal(recovered.job.state, 'SUBMISSION_UNKNOWN');
 
-      const genRes = await fetch(`${baseUrl}/api/character-lab/generate`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          commentatorId: 'vance',
-          operatorApprovedPaidGeneration: true,
-          approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-          input: makeValidInput(['https://v3.fal.media/files/mock/a.png']),
-        }),
-      });
-      assert.equal(genRes.status, 503);
-    } finally {
-      mockFalConfigured = true;
-    }
-  });
-
-  // ---------------------------------------------------------------------------
-  // TEST 3: VALID & INVALID REFERENCE IMAGE UPLOADS
-  // ---------------------------------------------------------------------------
-  it('validates PNG, JPEG, and WebP magic bytes and dimensions while rejecting fake files, collages, and invalid commentators', async () => {
-    // 3a. Valid PNG, JPEG, WebP uploads succeed and return genuine fal storage HTTPS URLs
-    for (const sample of [
-      { name: 'vance_front.png', mime: 'image/png', buf: makeTestPngBuffer(640, 640) },
-      { name: 'vance_side.jpg', mime: 'image/jpeg', buf: makeTestJpegBuffer(640, 640) },
-      { name: 'vance_rear.webp', mime: 'image/webp', buf: makeTestWebpBuffer(640, 640) },
-    ]) {
-      const boundary = '----ValidUploadBoundary';
-      const body = buildMultipartBody({
-        boundary,
-        commentatorId: 'vance',
-        fileName: sample.name,
-        mimeType: sample.mime,
-        fileBuffer: sample.buf,
-      });
-      const res = await fetch(`${baseUrl}/api/character-lab/upload`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        },
-        body,
-      });
-      assert.equal(res.status, 201, `Expected 201 for ${sample.name}`);
-      const data = (await res.json()) as {
-        upload: { falUrl: string; width: number; height: number; mimeType: string };
-      };
-      assert.match(data.upload.falUrl, /^https:\/\/v3\.fal\.media\//);
-      assert.equal(data.upload.width, 640);
-      assert.equal(data.upload.height, 640);
-      if (sample.mime === 'image/png') {
-        uploadedPngUrl = data.upload.falUrl;
-      }
-    }
-
-    // 3b. Reject disguised non-image file claiming to be image/png
-    {
-      const boundary = '----FakePngBoundary';
-      const body = buildMultipartBody({
-        boundary,
-        commentatorId: 'vance',
-        fileName: 'exploit.png',
-        mimeType: 'image/png',
-        fileBuffer: Buffer.from('<!DOCTYPE html><script>alert(1)</script>'),
-      });
-      const res = await fetch(`${baseUrl}/api/character-lab/upload`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        },
-        body,
-      });
-      assert.equal(res.status, 400);
-      const json = (await res.json()) as { error: { code: string } };
-      assert.equal(json.error.code, 'INVALID_IMAGE_FILE');
-    }
-
-    // 3c. Reject extreme panoramic multi-character collage / turnaround strip (2000x300)
-    {
-      const boundary = '----CollageBoundary';
-      const body = buildMultipartBody({
-        boundary,
-        commentatorId: 'vance',
-        fileName: 'collage_strip.png',
-        mimeType: 'image/png',
-        fileBuffer: makeTestPngBuffer(2000, 300),
-      });
-      const res = await fetch(`${baseUrl}/api/character-lab/upload`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        },
-        body,
-      });
-      assert.equal(res.status, 400);
-      const json = (await res.json()) as { error: { code: string } };
-      assert.equal(json.error.code, 'MULTI_CHARACTER_COLLAGE_SUSPECTED');
-    }
-
-    // 3d. Reject non-canonical commentator ID
-    {
-      const boundary = '----BadCommentatorBoundary';
-      const body = buildMultipartBody({
-        boundary,
-        commentatorId: 'renamed_fake_caster',
-        fileName: 'front.png',
-        mimeType: 'image/png',
-        fileBuffer: makeTestPngBuffer(512, 512),
-      });
-      const res = await fetch(`${baseUrl}/api/character-lab/upload`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        },
-        body,
-      });
-      assert.equal(res.status, 400);
-      const json = (await res.json()) as { error: { code: string } };
-      assert.equal(json.error.code, 'INVALID_COMMENTATOR_ID');
-    }
-  });
-
-  // ---------------------------------------------------------------------------
-  // TEST 4: STRICT RODIN V2.5 INPUT SCHEMA VALIDATION
-  // ---------------------------------------------------------------------------
-  it('enforces Rodin v2.5 input schema and rejects invented rigging/animation params, bad URLs, long prompts, incompatible tiers, and invalid seeds', async () => {
-    // Arm master switch so schema validation runs
-    await fetch(`${baseUrl}/api/character-lab/config/cost-controls`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ generationMasterEnabled: true }),
-    });
-
-    const invalidPayloads: Array<{ label: string; input: Record<string, unknown> }> = [
-      {
-        label: '0 image_urls',
-        input: { ...makeValidInput([]) },
-      },
-      {
-        label: '6 image_urls (> 5 max)',
-        input: {
-          ...makeValidInput([
-            uploadedPngUrl,
-            uploadedPngUrl,
-            uploadedPngUrl,
-            uploadedPngUrl,
-            uploadedPngUrl,
-            uploadedPngUrl,
-          ]),
-        },
-      },
-      {
-        label: 'local file path instead of fal storage URL',
-        input: { ...makeValidInput(['/public/assets/tesseract-logo.png']) },
-      },
-      {
-        label: 'arbitrary non-fal external URL',
-        input: { ...makeValidInput(['https://example.com/fake.png']) },
-      },
-      {
-        label: 'prompt exceeding 1024 characters',
-        input: {
-          ...makeValidInput([uploadedPngUrl], { prompt: 'A'.repeat(1025) }),
-        },
-      },
-      {
-        label: 'incompatible tier Gen-2.5-Low + 2M Triangle',
-        input: {
-          ...makeValidInput([uploadedPngUrl], {
-            tier: 'Gen-2.5-Low',
-            quality_mesh_option: '2M Triangle',
-          }),
-        },
-      },
-      {
-        label: 'incompatible tier Gen-2.5-High + 2K Triangle',
-        input: {
-          ...makeValidInput([uploadedPngUrl], {
-            tier: 'Gen-2.5-High',
-            quality_mesh_option: '2K Triangle',
-          }),
-        },
-      },
-      {
-        label: 'seed > 65535',
-        input: {
-          ...makeValidInput([uploadedPngUrl], { seed: 70000 }),
-        },
-      },
-      {
-        label: 'invented undocumented parameter enable_rigging',
-        input: {
-          ...makeValidInput([uploadedPngUrl]),
-          enable_rigging: true,
-        },
-      },
-      {
-        label: 'invented undocumented parameter animation',
-        input: {
-          ...makeValidInput([uploadedPngUrl]),
-          animation: 'idle_talk',
-        },
-      },
-    ];
-
-    for (const item of invalidPayloads) {
-      const res = await fetch(`${baseUrl}/api/character-lab/generate`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          commentatorId: 'vance',
-          operatorApprovedPaidGeneration: true,
-          approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-          input: item.input,
-        }),
-      });
-      assert.equal(res.status, 400, `Expected 400 for ${item.label}`);
-      const errJson = (await res.json()) as { error: { code: string } };
-      assert.equal(errJson.error.code, 'INVALID_INPUT_SCHEMA');
-    }
-    assert.equal(submitCallCount, 0, 'Zero fal submissions should occur on invalid schema');
-  });
-
-  // ---------------------------------------------------------------------------
-  // TEST 5, 6, 7, 8: COST CONTROLS, DUPLICATE BLOCKING, QUEUE LIFECYCLE,
-  // OWNERSHIP CHECK, RELOAD RECOVERY, COMPLETED RETRIEVAL & VERSIONED EXPORT
-  // ---------------------------------------------------------------------------
-  it('enforces explicit cost approval, prevents duplicate submissions, tracks queue states, recovers across reload, enforces job ownership, and exports versioned assets', async () => {
-    // 5a. Disarm master switch -> generation blocked (403)
-    await fetch(`${baseUrl}/api/character-lab/config/cost-controls`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ generationMasterEnabled: false }),
-    });
-
-    const blockedByMaster = await fetch(`${baseUrl}/api/character-lab/generate`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        commentatorId: 'vance',
-        operatorApprovedPaidGeneration: true,
-        approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-        input: makeValidInput([uploadedPngUrl]),
-      }),
-    });
-    assert.equal(blockedByMaster.status, 403);
-
-    // Re-arm master switch, but omit explicit per-request operator confirmation -> blocked (400)
-    await fetch(`${baseUrl}/api/character-lab/config/cost-controls`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ generationMasterEnabled: true }),
-    });
-
-    const missingApproval = await fetch(`${baseUrl}/api/character-lab/generate`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        commentatorId: 'vance',
-        operatorApprovedPaidGeneration: false,
-        input: makeValidInput([uploadedPngUrl]),
-      }),
-    });
-    assert.equal(missingApproval.status, 400);
-
-    // 5b. Approved submission enqueues job and immediately persists request_id
-    const genRes = await fetch(`${baseUrl}/api/character-lab/generate`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        commentatorId: 'vance',
-        operatorApprovedPaidGeneration: true,
-        approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-        input: makeValidInput([uploadedPngUrl]),
-      }),
-    });
-    assert.equal(genRes.status, 202);
-    const { job } = (await genRes.json()) as { job: CharacterLabJobRecord };
-    assert.equal(job.state, 'IN_QUEUE');
-    assert.equal(job.requestId, 'req_mock_1');
-    assert.equal(submitCallCount, 1);
-
-    // 5c. Duplicate identical submission while IN_QUEUE is blocked (409) without calling fal again
-    const dupRes = await fetch(`${baseUrl}/api/character-lab/generate`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        commentatorId: 'vance',
-        operatorApprovedPaidGeneration: true,
-        approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-        input: makeValidInput([uploadedPngUrl]),
-      }),
-    });
-    assert.equal(dupRes.status, 409);
-    assert.equal(submitCallCount, 1);
-
-    // 2b. Operator B cannot read Operator A's job (403 FORBIDDEN)
-    const crossOwnerRes = await fetch(
-      `${baseUrl}/api/character-lab/jobs/${job.id}`,
-      {
-        headers: { Authorization: `Bearer ${operatorBToken}` },
-      },
-    );
-    assert.equal(crossOwnerRes.status, 403);
-
-    // 6. Queue progress: IN_QUEUE -> IN_PROGRESS with logs
-    statusByReqId.set('req_mock_1', {
-      status: 'IN_PROGRESS',
-      request_id: 'req_mock_1',
-      logs: [{ message: 'Generating multi-view geometry field...' }],
-    });
-
-    const progRes = await fetch(`${baseUrl}/api/character-lab/jobs/${job.id}`, {
-      headers: { Authorization: `Bearer ${operatorAToken}` },
-    });
-    assert.equal(progRes.status, 200);
-    const progJson = (await progRes.json()) as { job: CharacterLabJobRecord };
-    assert.equal(progJson.job.state, 'IN_PROGRESS');
-    assert.ok(
-      progJson.job.logs.some((l) =>
-        l.message.includes('Generating multi-view geometry field'),
-      ),
-    );
-
-    // 7. Reload recovery: instantiate a brand-new CharacterLabJobStore reading from disk
-    const reloadedStore = new CharacterLabJobStore({ dataDir });
-    const recoveredJob = reloadedStore.getJobById(job.id);
-    assert.ok(recoveredJob, 'Job should be recovered from disk across reload');
-    assert.equal(recoveredJob.requestId, 'req_mock_1');
-    assert.equal(recoveredJob.state, 'IN_PROGRESS');
-
-    // 8. Completed model retrieval & versioned asset promotion
-    const glbUrl = 'https://v3.fal.media/files/mock/vance_rodin_v25.glb';
-    const texUrl = 'https://v3.fal.media/files/mock/vance_albedo.png';
-    artifactPayloads.set(glbUrl, {
-      status: 200,
-      contentType: 'model/gltf-binary',
-      buffer: makeTestGlbBuffer({ hasSkin: false, hasAnimation: false }),
-    });
-    artifactPayloads.set(texUrl, {
-      status: 200,
-      contentType: 'image/png',
-      buffer: makeTestPngBuffer(512, 512),
-    });
-
-    statusByReqId.set('req_mock_1', {
-      status: 'COMPLETED',
-      request_id: 'req_mock_1',
-      logs: [{ message: 'Baking PBR textures complete.' }],
-    });
-    resultByReqId.set('req_mock_1', {
-      requestId: 'req_mock_1',
-      data: {
-        model_mesh: {
-          url: glbUrl,
-          file_name: 'vance.glb',
-          content_type: 'model/gltf-binary',
-        },
-        textures: [
-          {
-            url: texUrl,
-            file_name: 'albedo.png',
-            width: 1024,
-            height: 1024,
-            content_type: 'image/png',
+      // Attaching an unverified/nonexistent request_id MUST be rejected
+      const badRec = await fetch(
+        `${srv.baseUrl}/api/character-lab/jobs/job_restart_001/reconcile`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
           },
-        ],
-        seed: 1234,
-      },
-    });
-
-    const donePoll = await fetch(`${baseUrl}/api/character-lab/jobs/${job.id}`, {
-      headers: { Authorization: `Bearer ${operatorAToken}` },
-    });
-    const doneJson = (await donePoll.json()) as { job: CharacterLabJobRecord };
-    assert.equal(doneJson.job.state, 'COMPLETED');
-    assert.equal(doneJson.job.result?.modelMesh.url, glbUrl);
-    assert.equal(doneJson.job.result?.textures.length, 1);
-    assert.equal(doneJson.job.result?.seed, 1234);
-
-    // Explicit approval required to write commentator asset
-    const unapprovedSave = await fetch(
-      `${baseUrl}/api/character-lab/jobs/${job.id}/approve-asset`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': 'application/json',
+          body: JSON.stringify({
+            action: 'attach_request_id',
+            requestId: 'nonexistent_id_1234',
+          }),
         },
-        body: JSON.stringify({ approved: false }),
-      },
-    );
-    assert.equal(unapprovedSave.status, 400);
-
-    const approvedSave = await fetch(
-      `${baseUrl}/api/character-lab/jobs/${job.id}/approve-asset`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ approved: true }),
-      },
-    );
-    assert.equal(approvedSave.status, 200);
-    const savedPayload = (await approvedSave.json()) as {
-      manifest: {
-        characterId: string;
-        modelEndpoint: string;
-        requestId: string;
-        assetVersion: number;
-        classification: string;
-        riggingStatus: string;
-        animationStatus: string;
-      };
-    };
-    assert.equal(savedPayload.manifest.characterId, 'vance');
-    assert.equal(savedPayload.manifest.modelEndpoint, RODIN_V25_ENDPOINT);
-    assert.equal(savedPayload.manifest.requestId, 'req_mock_1');
-    assert.equal(savedPayload.manifest.assetVersion, 1);
-    assert.equal(savedPayload.manifest.classification, 'UNRIGGED MESH');
-    assert.equal(savedPayload.manifest.riggingStatus, 'unrigged');
-    assert.equal(savedPayload.manifest.animationStatus, 'none');
-
-    assert.ok(
-      fs.existsSync(
-        path.join(publicDir, 'assets/characters/commentators/vance/model.glb'),
-      ),
-    );
-    assert.ok(
-      fs.existsSync(
-        path.join(publicDir, 'assets/characters/commentators/vance/manifest.json'),
-      ),
-    );
-
-    // Expired fal CDN URL detection (410)
-    artifactPayloads.set(glbUrl, {
-      status: 410,
-      contentType: 'text/plain',
-      buffer: Buffer.from('Gone'),
-    });
-    const expiredArtifactRes = await fetch(
-      `${baseUrl}/api/character-lab/jobs/${job.id}/artifact?kind=glb`,
-      {
-        headers: { Authorization: `Bearer ${operatorAToken}` },
-      },
-    );
-    assert.equal(expiredArtifactRes.status, 410);
-    const expiredErr = (await expiredArtifactRes.json()) as {
-      error: { code: string };
-    };
-    assert.equal(expiredErr.error.code, 'EXPIRED_RESULT_URL');
-  });
-
-  // ---------------------------------------------------------------------------
-  // TEST 7B, 9, 11: SUBMISSION_UNKNOWN RECONCILIATION, FAILED RECOVERY (NO AUTO-RETRY),
-  // DAILY LIMIT & SECRET LEAKAGE PREVENTION
-  // ---------------------------------------------------------------------------
-  it('handles ambiguous submissions via SUBMISSION_UNKNOWN without re-billing, prevents auto-retry on 403/failures, enforces daily limits, and redacts secrets', async () => {
-    const countBefore = submitCallCount;
-
-    // 7b. Simulate network drop mid-submit where FAL_KEY was accidentally echoed in upstream error
-    submitBehavior = async () => {
-      throw new Error(
-        `Socket hang up while sending Key ${FAKE_SECRET_KEY} to queue`,
       );
-    };
+      assert.equal(badRec.status, 400);
 
-    const ambigRes = await fetch(`${baseUrl}/api/character-lab/generate`, {
+      // Attaching verified request_id whose COMPLETED status includes error/error_type -> classified FAILED
+      const goodRec = await fetch(
+        `${srv.baseUrl}/api/character-lab/jobs/job_restart_001/reconcile`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            action: 'attach_request_id',
+            requestId: 'valid_err_req_9999',
+          }),
+        },
+      );
+      assert.equal(goodRec.status, 200);
+      const recJson = (await goodRec.json()) as {
+        job: { state: string; error: { code: string } | null };
+      };
+      assert.equal(recJson.job.state, 'FAILED');
+      assert.equal(recJson.job.error?.code, 'FAL_GENERATION_FAILED');
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    ws.cleanup();
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TESTS 12, 13, 14 & 20: Redirect SSRF, Streaming Byte Cap, GLB Validation,
+// Busboy + Pixel Decoding
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('12 & 13. Redirect SSRF to loopback/untrusted host rejected; oversized streaming download aborts before full allocation', async () => {
+  // Redirect hop to loopback IP MUST be rejected
+  await assert.rejects(
+    () =>
+      streamValidatedArtifact('https://v3.fal.media/files/model.glb', {
+        maxBytes: 1024 * 1024,
+        skipDnsCheck: true,
+        fetchImpl: async () =>
+          new Response(null, {
+            status: 302,
+            headers: { Location: 'http://127.0.0.1:8080/internal-metadata' },
+          }),
+      }),
+    (err: unknown) =>
+      err instanceof TransferSecurityError &&
+      err.code === 'UNSAFE_URL_OR_REDIRECT',
+  );
+
+  // Oversized streaming download without Content-Length aborts after reading > maxBytes
+  let chunksPulled = 0;
+  const oversizedStream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      chunksPulled += 1;
+      controller.enqueue(new Uint8Array(4096));
+      if (chunksPulled >= 50) controller.close();
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      streamValidatedArtifact('https://v3.fal.media/files/huge.glb', {
+        maxBytes: 10_000,
+        skipDnsCheck: true,
+        fetchImpl: async () =>
+          new Response(oversizedStream, {
+            status: 200,
+            headers: { 'Content-Type': 'model/gltf-binary' },
+          }),
+      }),
+    (err: unknown) =>
+      err instanceof TransferSecurityError &&
+      err.code === 'TRANSFER_LIMIT_EXCEEDED',
+  );
+  // Aborted well before pulling all 50 chunks (200 KB)
+  assert.ok(chunksPulled <= 5, `Expected early stream abort, pulled ${chunksPulled} chunks`);
+});
+
+test('14. Server GLB validator accepts valid static/rigged GLBs and rejects external URI, non-finite transform, and unsupported extension', async () => {
+  const staticGlb = createValidStaticGlb();
+  const staticRep = await validateGlbServer(staticGlb);
+  assert.equal(staticRep.validGlb, true);
+  assert.equal(staticRep.classification, 'UNRIGGED MESH');
+  assert.equal(staticRep.triangleCount, 1);
+
+  const riggedGlb = createValidRiggedAnimatedGlb();
+  const riggedRep = await validateGlbServer(riggedGlb);
+  assert.equal(riggedRep.validGlb, true);
+  assert.equal(riggedRep.hasSkeleton, true);
+  assert.equal(riggedRep.hasValidSkinWeights, true);
+  assert.equal(riggedRep.hasSkeletalAnimation, true);
+  assert.equal(riggedRep.classification, 'ANIMATED CHARACTER');
+
+  // External URI inside GLB MUST be rejected
+  const externalUriGlb = buildGlbFromJsonAndBin(
+    {
+      asset: { version: '2.0' },
+      buffers: [{ uri: 'https://evil.example/steal.bin', byteLength: 16 }],
+    },
+    Buffer.alloc(16),
+  );
+  const extRep = await validateGlbServer(externalUriGlb);
+  assert.equal(extRep.validGlb, false);
+  assert.equal(extRep.hasExternalReferences, true);
+
+  // Unsupported required extension MUST be rejected
+  const badExtGlb = buildGlbFromJsonAndBin(
+    {
+      asset: { version: '2.0' },
+      extensionsRequired: ['VENDOR_unknown_unsupported_ext'],
+      scenes: [{ nodes: [0] }],
+      nodes: [{ name: 'N' }],
+    },
+    Buffer.alloc(4),
+  );
+  const badExtRep = inspectGlbBinary(new Uint8Array(badExtGlb));
+  assert.equal(badExtRep.validGlb, false);
+});
+
+test('20. Busboy streaming upload + pngjs pixel decoding rejects corrupted fake-header PNG', async () => {
+  const ws = makeTempWorkspace();
+  const srv = await startTestServer({
+    characterLabDeps: {
+      dataDir: ws.dataDir,
+      publicAssetsDir: ws.publicAssetsDir,
+      getEnvPasscode: () => 'test-passcode-999',
+      getFalKey: () => '11111111-1111-1111-1111-111111111111:secretkey123456',
+      rodinAdapter: {
+        async uploadImage() {
+          throw new Error('should never upload corrupted PNG');
+        },
+        async submitQueue() {
+          throw new Error('unused');
+        },
+        async getQueueStatus() {
+          throw new Error('unused');
+        },
+        async getQueueResult() {
+          throw new Error('unused');
+        },
+      },
+    },
+  });
+
+  try {
+    const { token } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'test-passcode-999' }),
+      })
+    ).json()) as { token: string };
+
+    // Craft fake PNG header with 256x256 IHDR but garbage zlib payload -> pngjs decode MUST reject
+    const fakePng = Buffer.alloc(64, 0xaa);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(fakePng, 0);
+    fakePng.writeUInt32BE(13, 8);
+    fakePng.write('IHDR', 12, 'ascii');
+    fakePng.writeUInt32BE(256, 16);
+    fakePng.writeUInt32BE(256, 20);
+
+    const mp = createMultipartPngPayload('vance', fakePng, 'corrupt.png');
+    const res = await fetch(`${srv.baseUrl}/api/character-lab/upload`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'Content-Type': mp.contentType,
       },
-      body: JSON.stringify({
-        commentatorId: 'mara',
-        operatorApprovedPaidGeneration: true,
-        approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-        input: makeValidInput([uploadedPngUrl], { seed: 2222 }),
-      }),
+      body: mp.body,
     });
-    assert.equal(ambigRes.status, 502);
-    const ambigBodyText = await ambigRes.text();
-    // Test 11: Secret MUST NEVER appear anywhere in response
-    assert.ok(
-      !ambigBodyText.includes(FAKE_SECRET_KEY),
-      'FAL_KEY must be completely redacted from error payload',
-    );
-    assert.ok(!ambigBodyText.includes('super_secret_fal_credential_value'));
+    assert.equal(res.status, 400);
+  } finally {
+    await srv.close();
+    ws.cleanup();
+  }
+});
 
-    const ambigJson = JSON.parse(ambigBodyText) as { job: CharacterLabJobRecord };
-    assert.equal(ambigJson.job.state, 'SUBMISSION_UNKNOWN');
+// ─────────────────────────────────────────────────────────────────────────────
+// TESTS 15, 16, 17, 18: End-to-End Mocked Rodin -> Immutable v1 -> Meshy Rigging
+// -> Failure Preserves v1 -> Rigged v2 -> Activate & Rollback + Ed25519 Webhooks
+// ─────────────────────────────────────────────────────────────────────────────
 
-    // While SUBMISSION_UNKNOWN is unresolved, new submissions are blocked (409)
-    const blockedWhileUnknown = await fetch(
-      `${baseUrl}/api/character-lab/generate`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          commentatorId: 'brix',
-          operatorApprovedPaidGeneration: true,
-          approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-          input: makeValidInput([uploadedPngUrl], { seed: 3333 }),
-        }),
-      },
-    );
-    assert.equal(blockedWhileUnknown.status, 409);
+test('15, 16, 17 & 18. Rodin & Meshy schema separation, rigging failure preserves v1, immutable v1/v2 activate & rollback, and Ed25519 webhook verification + replay protection', async () => {
+  const ws = makeTempWorkspace();
+  const staticGlb = createValidStaticGlb();
+  const riggedGlb = createValidRiggedAnimatedGlb();
+  let failRiggingNext = true;
 
-    // Reconcile SUBMISSION_UNKNOWN as confirmed not enqueued -> marks CANCELLED without calling fal
-    const reconcileRes = await fetch(
-      `${baseUrl}/api/character-lab/jobs/${ambigJson.job.id}/reconcile`,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${operatorAToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ action: 'confirm_not_enqueued' }),
-      },
-    );
-    assert.equal(reconcileRes.status, 200);
-    assert.equal(submitCallCount, countBefore, 'Zero automatic retries occurred');
+  // Generate Ed25519 test keypair for fal webhook signing
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const pubJwk = publicKey.export({ format: 'jwk' }) as unknown as FalJwk;
+  const verifier = new FalWebhookVerifier(async () => [pubJwk]);
 
-    // 9. Simulate HTTP 403 Exhausted balance -> transitions to FAILED with credits remedy and zero retries
-    let attempts403 = 0;
-    submitBehavior = async () => {
-      attempts403 += 1;
-      throw Object.assign(new Error('Forbidden'), {
-        status: 403,
-        body: { detail: 'Exhausted balance' },
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('rodin_v1.glb')) {
+      return new Response(new Uint8Array(staticGlb), {
+        status: 200,
+        headers: { 'Content-Type': 'model/gltf-binary' },
       });
-    };
+    }
+    if (url.includes('meshy_rigged_v2.glb')) {
+      return new Response(new Uint8Array(riggedGlb), {
+        status: 200,
+        headers: { 'Content-Type': 'model/gltf-binary' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
 
-    const billingRes = await fetch(`${baseUrl}/api/character-lab/generate`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        commentatorId: 'brix',
-        operatorApprovedPaidGeneration: true,
-        approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-        input: makeValidInput([uploadedPngUrl], { seed: 4444 }),
-      }),
-    });
-    assert.equal(billingRes.status, 403);
-    assert.equal(attempts403, 1, '403 billing failure must never be retried');
-    const billingJson = (await billingRes.json()) as {
-      job: CharacterLabJobRecord;
-    };
-    assert.equal(billingJson.job.state, 'FAILED');
-    assert.equal(billingJson.job.error?.code, 'FAL_BILLING_OR_LOCKED');
-    assert.match(
-      billingJson.job.error?.remedy ?? '',
-      /https:\/\/fal\.ai\/dashboard\/usage-billing\/credits/,
-    );
+  const mockRodin: RodinFalAdapter = {
+    async uploadImage() {
+      return 'https://v3.fal.media/files/test/vance_ref.png';
+    },
+    async submitQueue(): Promise<FalQueueSubmitResponse> {
+      return { request_id: 'rodin_req_001' };
+    },
+    async getQueueStatus(): Promise<FalQueueStatusResponse> {
+      return { status: 'COMPLETED', logs: [] };
+    },
+    async getQueueResult(): Promise<FalQueueResultResponse<RodinV25Output>> {
+      return {
+        requestId: 'rodin_req_001',
+        data: {
+          model_mesh: {
+            url: 'https://v3.fal.media/files/test/rodin_v1.glb',
+            file_name: 'rodin_v1.glb',
+          },
+          textures: [],
+          seed: 4242,
+        },
+      };
+    },
+  };
 
-    // Enforce Daily Limit: ambigJob was confirmed_not_enqueued (not billed) and 403 pre-enqueue was not billed,
-    // so 1 job (req_mock_1) is currently counted today. Submit a 2nd billable job and set dailyLimit=2 so the 3rd returns 429.
-    mockDailyLimit = 2;
-    submitBehavior = async () => ({
-      request_id: `req_mock_${++submitCallCount}`,
-    });
-    const secondBillableJobRes = await fetch(`${baseUrl}/api/character-lab/generate`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${operatorAToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        commentatorId: 'mike',
-        operatorApprovedPaidGeneration: true,
-        approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-        input: makeValidInput([uploadedPngUrl], { seed: 5555 }),
-      }),
-    });
-    assert.equal(secondBillableJobRes.status, 202);
+  let meshySubmitCount = 0;
+  const mockMeshy: MeshyFalAdapter = {
+    async uploadModelGlb() {
+      return 'https://v3.fal.media/files/test/uploaded_source_v1.glb';
+    },
+    async submitQueue(_input: MeshyRiggingInput): Promise<FalQueueSubmitResponse> {
+      meshySubmitCount += 1;
+      if (failRiggingNext) {
+        failRiggingNext = false;
+        throw Object.assign(new Error('Meshy rejected non-humanoid pose'), {
+          status: 422,
+        });
+      }
+      return { request_id: `meshy_req_00${meshySubmitCount}` };
+    },
+    async getQueueStatus(): Promise<FalQueueStatusResponse> {
+      return { status: 'IN_PROGRESS', logs: [] };
+    },
+    async getQueueResult(): Promise<FalQueueResultResponse<MeshyRiggingOutput>> {
+      return {
+        requestId: `meshy_req_00${meshySubmitCount}`,
+        data: {
+          rigged_character_glb: {
+            url: 'https://v3.fal.media/files/test/meshy_rigged_v2.glb',
+          },
+          animation_glb: {
+            url: 'https://v3.fal.media/files/test/meshy_rigged_v2.glb',
+          },
+          rig_task_id: 'task_meshy_001',
+        },
+      };
+    },
+  };
 
-    const quotaExceededRes = await fetch(
-      `${baseUrl}/api/character-lab/generate`,
-      {
+  const srv = await startTestServer({
+    characterLabDeps: {
+      dataDir: ws.dataDir,
+      publicAssetsDir: ws.publicAssetsDir,
+      getEnvPasscode: () => 'test-passcode-999',
+      getFalKey: () => '11111111-1111-1111-1111-111111111111:secretkey123456',
+      getEnvRodinEnabled: () => true,
+      getEnvRiggingEnabled: () => true,
+      getStorageDurable: () => true,
+      getRodinDailyLimit: () => 5,
+      getRiggingDailyLimit: () => 5,
+      getDailyBudgetUsd: () => 5.0,
+      getLiveImportedCommentatorsEnabled: () => true,
+      rodinAdapter: mockRodin,
+      meshyAdapter: mockMeshy,
+      webhookVerifier: verifier,
+      fetchImpl: mockFetch,
+    },
+  });
+
+  try {
+    const { token } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'test-passcode-999' }),
+      })
+    ).json()) as { token: string };
+
+    // Upload ref image
+    const mp = createMultipartPngPayload('vance', createValidPngBuffer(256, 256));
+    const { upload } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/upload`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${operatorAToken}`,
+          Authorization: `Bearer ${token}`,
+          'Content-Type': mp.contentType,
+        },
+        body: mp.body,
+      })
+    ).json()) as { upload: { uploadId: string } };
+
+    // 15a. Rodin MUST reject browser image_urls and forbidden rigging/HighPack params
+    const badRodin = await fetch(`${srv.baseUrl}/api/character-lab/approvals`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        endpoint: RODIN_V25_ENDPOINT,
+        commentatorId: 'vance',
+        uploadIds: [upload.uploadId],
+        settings: { addons: 'HighPack', rig: true },
+      }),
+    });
+    assert.equal(badRodin.status, 400);
+
+    // Approve & submit Rodin v2.5 job -> poll -> approve immutable v1 & activate
+    const { approval: apr1 } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/approvals`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          commentatorId: 'gideon',
-          operatorApprovedPaidGeneration: true,
-          approvalToken: CHARACTER_LAB_APPROVAL_TOKEN,
-          input: makeValidInput([uploadedPngUrl], { seed: 6666 }),
+          endpoint: RODIN_V25_ENDPOINT,
+          commentatorId: 'vance',
+          uploadIds: [upload.uploadId],
+          settings: {},
         }),
+      })
+    ).json()) as { approval: { approvalId: string } };
+
+    const { job: rodinJob } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/generate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          approvalId: apr1.approvalId,
+          commentatorId: 'vance',
+          uploadIds: [upload.uploadId],
+          settings: {},
+        }),
+      })
+    ).json()) as { job: { id: string } };
+
+    const polledRodin = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/jobs/${rodinJob.id}?poll=1`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { job: { state: string; cachedArtifacts: unknown[] } };
+    assert.equal(polledRodin.job.state, 'COMPLETED');
+    assert.equal(polledRodin.job.cachedArtifacts.length, 1);
+
+    const v1Res = (await (
+      await fetch(
+        `${srv.baseUrl}/api/character-lab/jobs/${rodinJob.id}/approve-asset`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ activateImmediately: true }),
+        },
+      )
+    ).json()) as { manifest: { assetVersion: number; sha256: string } };
+    assert.equal(v1Res.manifest.assetVersion, 1);
+    const v1Hash = v1Res.manifest.sha256;
+
+    // 15b. Meshy MUST reject browser-supplied model_url
+    const badMeshy = await fetch(`${srv.baseUrl}/api/character-lab/rig`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
       },
-    );
-    assert.equal(quotaExceededRes.status, 429);
-    const quotaErr = (await quotaExceededRes.json()) as {
-      error: { code: string };
-    };
-    assert.equal(quotaErr.error.code, 'DAILY_LIMIT_REACHED');
-  });
-
-  // ---------------------------------------------------------------------------
-  // TEST 10: GLB BINARY INSPECTION, CAPABILITY CLASSIFICATION & FUTURE RIGGING STUB
-  // ---------------------------------------------------------------------------
-  it('classifies UNRIGGED MESH, RIGGED CHARACTER, and ANIMATED CHARACTER accurately, rejects corrupt GLBs, and isolates future rigging interface', async () => {
-    const staticReport = inspectGlbBinary(
-      makeTestGlbBuffer({
-        hasSkin: false,
-        hasAnimation: false,
-        hasMorphTargets: false,
-      }),
-    );
-    assert.equal(staticReport.validGlb, true);
-    assert.equal(staticReport.triangleCount, 1);
-    assert.equal(staticReport.hasSkeleton, false);
-    assert.equal(staticReport.animationClipCount, 0);
-    assert.equal(staticReport.classification, 'UNRIGGED MESH');
-
-    const riggedReport = inspectGlbBinary(
-      makeTestGlbBuffer({
-        hasSkin: true,
-        hasAnimation: false,
-        hasMorphTargets: true,
-      }),
-    );
-    assert.equal(riggedReport.hasSkeleton, true);
-    assert.equal(riggedReport.boneCount, 2);
-    assert.equal(riggedReport.hasMorphTargets, true);
-    assert.equal(riggedReport.classification, 'RIGGED CHARACTER');
-
-    const animatedReport = inspectGlbBinary(
-      makeTestGlbBuffer({
-        hasSkin: true,
-        hasAnimation: true,
-      }),
-    );
-    assert.equal(animatedReport.animationClipCount, 1);
-    assert.equal(animatedReport.classification, 'ANIMATED CHARACTER');
-
-    assert.throws(
-      () => inspectGlbBinary(Buffer.from('NOT_A_GLB_FILE_PAYLOAD_123456')),
-      /Invalid GLB file/,
-    );
-
-    const riggingStub = new UnconfiguredRiggingService();
-    assert.equal(riggingStub.candidateEndpoint, FAL_RIGGING_CANDIDATE_ENDPOINT);
-    assert.equal(riggingStub.isEnabled, false);
-    await assert.rejects(() =>
-      riggingStub.submitRiggingJob({
-        characterId: 'vance',
-        sourceGlbPath: '/assets/characters/commentators/vance/model.glb',
+      body: JSON.stringify({
+        approvalId: 'apr_fake',
+        commentatorId: 'vance',
         sourceAssetVersion: 1,
-        targetPose: 'T-Pose',
-        includeStandardBroadcastIdleClips: true,
+        model_url: 'https://evil.example/model.glb',
+        settings: {},
       }),
-    );
-  });
+    });
+    assert.equal(badMeshy.status, 400);
 
-  // ---------------------------------------------------------------------------
-  // TEST 12: PUBLIC BROADCAST ISOLATION
-  // ---------------------------------------------------------------------------
-  it('keeps public RPSN broadcast completely isolated from Character Lab routes, bundles, and @fal-ai/client', () => {
-    // Route isolation checks
-    assert.equal(isPrivateCharacterLabRoute('/', ''), false);
-    assert.equal(isPrivateCharacterLabRoute('/', '?broadcast=true'), false);
-    assert.equal(isPrivateCharacterLabRoute('/', '?diag=true'), false);
-    // Even if someone passes ?broadcast=true on /character-lab, OBS broadcast mode overrides to false
-    assert.equal(
-      isPrivateCharacterLabRoute('/character-lab', '?broadcast=true'),
-      false,
-    );
-    assert.equal(isPrivateCharacterLabRoute('/character-lab', ''), true);
-    assert.equal(isPrivateCharacterLabRoute('/', '?lab=1'), true);
+    // 16. First Meshy rigging attempt FAILS -> approved v1 MUST remain untouched
+    const { approval: aprRigFail } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/approvals`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          endpoint: MESHY_RIGGING_ENDPOINT,
+          commentatorId: 'vance',
+          sourceAssetVersion: 1,
+          settings: { enable_animation: true, animation_action_id: 0 },
+        }),
+      })
+    ).json()) as { approval: { approvalId: string } };
 
-    // Static import isolation check across public broadcast & simulation files
-    const appSource = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/App.tsx'),
+    const rigFailRes = await fetch(`${srv.baseUrl}/api/character-lab/rig`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        approvalId: aprRigFail.approvalId,
+        commentatorId: 'vance',
+        sourceAssetVersion: 1,
+        settings: { enable_animation: true, animation_action_id: 0 },
+      }),
+    });
+    assert.equal(rigFailRes.status, 422);
+
+    // Verify v1 immutable manifest & active broadcast pointer are completely intact
+    const pubAfterFail = (await (
+      await fetch(`${srv.baseUrl}/api/broadcast/commentator-assets`)
+    ).json()) as {
+      commentators: { vance: { pointer: { activeVersion: number; sha256: string } } };
+    };
+    assert.equal(pubAfterFail.commentators.vance.pointer.activeVersion, 1);
+    assert.equal(pubAfterFail.commentators.vance.pointer.sha256, v1Hash);
+
+    // 18. Second Meshy rigging succeeds & completes via Ed25519-signed fal webhook!
+    const { approval: aprRigOk } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/approvals`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          endpoint: MESHY_RIGGING_ENDPOINT,
+          commentatorId: 'vance',
+          sourceAssetVersion: 1,
+          settings: { enable_animation: true, animation_action_id: 0 },
+        }),
+      })
+    ).json()) as { approval: { approvalId: string } };
+
+    const { job: rigJob } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/rig`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          approvalId: aprRigOk.approvalId,
+          commentatorId: 'vance',
+          sourceAssetVersion: 1,
+          settings: { enable_animation: true, animation_action_id: 0 },
+        }),
+      })
+    ).json()) as { job: { id: string; requestId: string } };
+
+    const webhookBody = Buffer.from(
+      JSON.stringify({
+        status: 'OK',
+        payload: {
+          rigged_character_glb: {
+            url: 'https://v3.fal.media/files/test/meshy_rigged_v2.glb',
+          },
+          animation_glb: {
+            url: 'https://v3.fal.media/files/test/meshy_rigged_v2.glb',
+          },
+          rig_task_id: 'task_meshy_001',
+        },
+      }),
       'utf8',
     );
-    assert.ok(
-      !appSource.includes('@fal-ai/client'),
-      'App.tsx must not import @fal-ai/client',
+    const ts = String(Math.floor(Date.now() / 1000));
+    const userId = 'fal_user_test';
+    const bodyHash = crypto.createHash('sha256').update(webhookBody).digest('hex');
+    const signedMsg = Buffer.from(
+      `${rigJob.requestId}\n${userId}\n${ts}\n${bodyHash}`,
+      'utf8',
     );
-    assert.match(
-      appSource,
-      /lazy\(\s*\(\)\s*=>\s*import\('\.\/characterLab\/CharacterLabApp'\)/,
-      'App.tsx must lazy-load CharacterLabApp',
-    );
+    const sigHex = crypto.sign(null, signedMsg, privateKey).toString('hex');
 
-    const checkDirIsolation = (
-      dir: string,
-      forbidCharacterLabApi: boolean,
-    ) => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          checkDirIsolation(full, forbidCharacterLabApi);
-        } else if (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) {
-          const content = fs.readFileSync(full, 'utf8');
-          assert.ok(
-            !content.includes('@fal-ai/client'),
-            `Browser/engine module ${full} must not import @fal-ai/client`,
-          );
-          if (forbidCharacterLabApi) {
-            assert.ok(
-              !content.includes('/api/character-lab'),
-              `Public broadcast/engine module ${full} must not call /api/character-lab`,
-            );
-          }
-        }
-      }
+    // Tampered webhook signature MUST be rejected (401)
+    const badWh = await fetch(`${srv.baseUrl}/api/character-lab/webhooks/fal`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-fal-webhook-request-id': rigJob.requestId,
+        'x-fal-webhook-user-id': userId,
+        'x-fal-webhook-timestamp': ts,
+        'x-fal-webhook-signature': '00'.repeat(64),
+      },
+      body: new Uint8Array(webhookBody),
+    });
+    assert.equal(badWh.status, 401);
+
+    // Valid Ed25519 webhook completes job and caches rigged GLB privately
+    const okWh = await fetch(`${srv.baseUrl}/api/character-lab/webhooks/fal`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-fal-webhook-request-id': rigJob.requestId,
+        'x-fal-webhook-user-id': userId,
+        'x-fal-webhook-timestamp': ts,
+        'x-fal-webhook-signature': sigHex,
+      },
+      body: new Uint8Array(webhookBody),
+    });
+    assert.equal(okWh.status, 200);
+
+    // Replay of identical webhook is idempotently deduplicated
+    const replayWh = await fetch(`${srv.baseUrl}/api/character-lab/webhooks/fal`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-fal-webhook-request-id': rigJob.requestId,
+        'x-fal-webhook-user-id': userId,
+        'x-fal-webhook-timestamp': ts,
+        'x-fal-webhook-signature': sigHex,
+      },
+      body: new Uint8Array(webhookBody),
+    });
+    const replayJson = (await replayWh.json()) as { duplicate?: boolean };
+    assert.equal(replayJson.duplicate, true);
+
+    // 17. Promote rigged job to immutable v2, activate v2, then rollback to v1
+    const v2Res = (await (
+      await fetch(
+        `${srv.baseUrl}/api/character-lab/jobs/${rigJob.id}/approve-asset`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ activateImmediately: true }),
+        },
+      )
+    ).json()) as {
+      manifest: { assetVersion: number; classification: string; riggingStatus: string };
+      pointer: { activeVersion: number; previousVersion: number };
     };
+    assert.equal(v2Res.manifest.assetVersion, 2);
+    assert.equal(v2Res.manifest.classification, 'ANIMATED CHARACTER');
+    assert.equal(v2Res.manifest.riggingStatus, 'rigged');
+    assert.equal(v2Res.pointer.activeVersion, 2);
+    assert.equal(v2Res.pointer.previousVersion, 1);
 
-    checkDirIsolation(path.resolve(process.cwd(), 'src/engine'), true);
-    checkDirIsolation(path.resolve(process.cwd(), 'src/components'), true);
-    checkDirIsolation(path.resolve(process.cwd(), 'src/characterLab'), false);
+    // Rollback atomically switches active pointer back to v1 without deleting v2
+    const rbRes = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/assets/vance/rollback`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      })
+    ).json()) as { pointer: { activeVersion: number } };
+    assert.equal(rbRes.pointer.activeVersion, 1);
+
+    // Both immutable v1 and v2 binaries still exist on disk
+    assert.ok(
+      fs.existsSync(
+        path.join(ws.publicAssetsDir, 'vance', 'versions', 'v1', 'model.glb'),
+      ),
+    );
+    assert.ok(
+      fs.existsSync(
+        path.join(ws.publicAssetsDir, 'vance', 'versions', 'v2', 'model.glb'),
+      ),
+    );
+  } finally {
+    await srv.close();
+    ws.cleanup();
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TESTS 21 & 22: RPSN 12-State Animation Director & Deterministic 30Hz Simulation
+// ─────────────────────────────────────────────────────────────────────────────
+
+test('21. RPSN 12-state Character Animation Director transitions deterministically and respects voiceMuted', () => {
+  assert.equal(RPSN_ANIMATION_STATES.length, 12);
+
+  // Speaking excited during overtime
+  assert.equal(
+    evaluateCommentatorAnimationState('vance', {
+      phase: 'live_match',
+      activeSpeaker: 'vance',
+      activeLineText: 'UNBELIEVABLE overtime wipeout!',
+      activeLinePriority: 10,
+      overtimeActive: true,
+      crowdHype: 90,
+      recentEliminationCount: 2,
+      hasWinner: false,
+      voiceMuted: false,
+      reducedMotion: false,
+      reducedEffects: false,
+    }),
+    'SpeakingExcited',
+  );
+
+  // Voice muted softens speaking state to SpeakingCalm
+  assert.equal(
+    evaluateCommentatorAnimationState('vance', {
+      phase: 'live_match',
+      activeSpeaker: 'vance',
+      activeLineText: 'UNBELIEVABLE overtime wipeout!',
+      activeLinePriority: 10,
+      overtimeActive: true,
+      crowdHype: 90,
+      recentEliminationCount: 2,
+      hasWinner: false,
+      voiceMuted: true,
+      reducedMotion: false,
+      reducedEffects: false,
+    }),
+    'SpeakingCalm',
+  );
+
+  // Mara tactical analysis
+  assert.equal(
+    evaluateCommentatorAnimationState('mara', {
+      phase: 'live_match',
+      activeSpeaker: 'mara',
+      activeLineText: 'Look at that Living Shield tactical ratio.',
+      activeLinePriority: 6,
+      overtimeActive: false,
+      crowdHype: 55,
+      recentEliminationCount: 0,
+      hasWinner: false,
+      voiceMuted: false,
+      reducedMotion: false,
+      reducedEffects: false,
+    }),
+    'SpeakingAnalysis',
+  );
+
+  // Listening toward active speaker (Brix at seat +1 listens left to Mara at seat -1)
+  assert.equal(
+    evaluateCommentatorAnimationState('brix', {
+      phase: 'live_match',
+      activeSpeaker: 'mara',
+      activeLineText: 'Steady neutral positioning from Rock.',
+      activeLinePriority: 5,
+      overtimeActive: false,
+      crowdHype: 40,
+      recentEliminationCount: 0,
+      hasWinner: false,
+      voiceMuted: false,
+      reducedMotion: false,
+      reducedEffects: false,
+    }),
+    'ListenLeft',
+  );
+
+  // Post-match celebration
+  assert.equal(
+    evaluateCommentatorAnimationState('brix', {
+      phase: 'post_match',
+      activeSpeaker: 'vance',
+      activeLineText: 'Paper takes the crown!',
+      activeLinePriority: 9,
+      overtimeActive: false,
+      crowdHype: 85,
+      recentEliminationCount: 0,
+      hasWinner: true,
+      voiceMuted: false,
+      reducedMotion: false,
+      reducedEffects: false,
+    }),
+    'Celebrate',
+  );
+});
+
+test('22. Missing broadcast GLB and disabled flag retain procedural fallback with zero fal or Character Lab dependency', async () => {
+  const ws = makeTempWorkspace();
+  // Even with FAL_KEY absent, Character Lab locked, and missing GLB files, public broadcast asset feed returns 200 cleanly
+  const srv = await startTestServer({
+    characterLabDeps: {
+      dataDir: ws.dataDir,
+      publicAssetsDir: ws.publicAssetsDir,
+      getNodeEnv: () => 'production',
+      getEnvPasscode: () => undefined,
+      getFalKey: () => undefined,
+      getLiveImportedCommentatorsEnabled: () => true,
+    },
   });
+
+  try {
+    // Write a dangling active.json pointing to a missing GLB file -> server omits broken slot so client keeps procedural fallback
+    const vanceDir = path.join(ws.publicAssetsDir, 'vance');
+    fs.mkdirSync(vanceDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(vanceDir, 'active.json'),
+      JSON.stringify({
+        schemaVersion: '2.0',
+        characterId: 'vance',
+        activeVersion: 99,
+        manifestPath: '/assets/characters/vance/versions/v99/manifest.json',
+        modelPath: '/assets/characters/vance/versions/v99/model.glb',
+        sha256: 'deadbeef',
+        classification: 'RIGGED CHARACTER',
+        activatedBy: 'operator_admin',
+        activatedAt: new Date().toISOString(),
+        previousVersion: null,
+      }),
+    );
+
+    const pub = await fetch(`${srv.baseUrl}/api/broadcast/commentator-assets`);
+    assert.equal(pub.status, 200);
+    const body = (await pub.json()) as {
+      liveImportedCommentatorsEnabled: boolean;
+      commentators: Record<string, unknown>;
+    };
+    assert.equal(body.liveImportedCommentatorsEnabled, true);
+    // Missing GLB slot is omitted so procedural rig fallback stays active
+    assert.equal(body.commentators.vance, undefined);
+    // Zero secrets or fal keys leaked in response body
+    assert.equal(JSON.stringify(body).includes('FAL_KEY'), false);
+  } finally {
+    await srv.close();
+    ws.cleanup();
+  }
+});
+
+test('23. Optional CHARACTER_LAB_WEBHOOK_BASE_URL disables webhooks when empty, missing, or "disabled", never sends "disabled" to fal, and completes via authenticated server-side polling', async () => {
+  // Unit checks for optional webhook resolver & direct sanitizer
+  assert.equal(resolveOptionalFalWebhookUrl(undefined), undefined);
+  assert.equal(resolveOptionalFalWebhookUrl(''), undefined);
+  assert.equal(resolveOptionalFalWebhookUrl('   '), undefined);
+  assert.equal(resolveOptionalFalWebhookUrl('disabled'), undefined);
+  assert.equal(resolveOptionalFalWebhookUrl('DISABLED'), undefined);
+  assert.equal(resolveOptionalFalWebhookUrl('  Disabled  '), undefined);
+  assert.equal(resolveOptionalFalWebhookUrl('http://insecure.local'), undefined);
+  assert.equal(
+    resolveOptionalFalWebhookUrl('https://rpsn-eternal-league.onrender.com/'),
+    'https://rpsn-eternal-league.onrender.com/api/character-lab/webhooks/fal',
+  );
+  assert.equal(sanitizeDirectWebhookUrl('disabled'), undefined);
+  assert.equal(
+    sanitizeDirectWebhookUrl('https://rpsn.example.com/api/character-lab/webhooks/fal'),
+    'https://rpsn.example.com/api/character-lab/webhooks/fal',
+  );
+
+  // Verify LiveRodinFalAdapter never forwards "disabled" as fal_webhook query param
+  let capturedSubmitUrl = '';
+  const liveRodinCheck = new LiveRodinFalAdapter(
+    () => '11111111-1111-1111-1111-111111111111:secretkey123456',
+    async (input) => {
+      capturedSubmitUrl = String(input);
+      return new Response(
+        JSON.stringify({ request_id: 'req_no_webhook_001' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    },
+  );
+  await liveRodinCheck.submitQueue(
+    {
+      image_urls: ['https://v3.fal.media/files/test/ref.png'],
+      tier: 'Gen-2.5-High',
+      geometry_file_format: 'glb',
+      material: 'PBR',
+      quality_mesh_option: '20K Triangle',
+      TAPose: true,
+      texture_delight: true,
+      enable_creative_mode: false,
+      hd_texture: false,
+      preview_render: true,
+      enable_safety_checker: true,
+    },
+    { webhookUrl: 'disabled' },
+  );
+  assert.equal(capturedSubmitUrl.includes('disabled'), false);
+  assert.equal(capturedSubmitUrl.includes('fal_webhook'), false);
+
+  // Full router integration with CHARACTER_LAB_WEBHOOK_BASE_URL = "disabled"
+  const ws = makeTempWorkspace();
+  const staticGlb = createValidStaticGlb();
+  const riggedGlb = createValidRiggedAnimatedGlb();
+  const observedWebhookOptions: Array<string | undefined> = [];
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes('rodin_poll.glb')) {
+      return new Response(new Uint8Array(staticGlb), {
+        status: 200,
+        headers: { 'Content-Type': 'model/gltf-binary' },
+      });
+    }
+    if (url.includes('meshy_poll.glb')) {
+      return new Response(new Uint8Array(riggedGlb), {
+        status: 200,
+        headers: { 'Content-Type': 'model/gltf-binary' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  const srv = await startTestServer({
+    characterLabDeps: {
+      dataDir: ws.dataDir,
+      publicAssetsDir: ws.publicAssetsDir,
+      getEnvPasscode: () => 'test-passcode-999',
+      getFalKey: () => '11111111-1111-1111-1111-111111111111:secretkey123456',
+      getEnvRodinEnabled: () => true,
+      getEnvRiggingEnabled: () => true,
+      getStorageDurable: () => true,
+      getRodinDailyLimit: () => 5,
+      getRiggingDailyLimit: () => 5,
+      getDailyBudgetUsd: () => 5.0,
+      getWebhookBaseUrl: () => 'disabled',
+      fetchImpl: mockFetch,
+      rodinAdapter: {
+        async uploadImage() {
+          return 'https://v3.fal.media/files/test/vance_ref.png';
+        },
+        async submitQueue(_input, options) {
+          observedWebhookOptions.push(options?.webhookUrl);
+          return { request_id: 'rodin_poll_only_001' };
+        },
+        async getQueueStatus() {
+          return { status: 'COMPLETED', logs: [] };
+        },
+        async getQueueResult() {
+          return {
+            requestId: 'rodin_poll_only_001',
+            data: {
+              model_mesh: { url: 'https://v3.fal.media/files/test/rodin_poll.glb' },
+              textures: [],
+              seed: 7,
+            },
+          };
+        },
+      },
+      meshyAdapter: {
+        async uploadModelGlb() {
+          return 'https://v3.fal.media/files/test/src_v1.glb';
+        },
+        async submitQueue(_input, options) {
+          observedWebhookOptions.push(options?.webhookUrl);
+          return { request_id: 'meshy_poll_only_001' };
+        },
+        async getQueueStatus() {
+          return { status: 'COMPLETED', logs: [] };
+        },
+        async getQueueResult() {
+          return {
+            requestId: 'meshy_poll_only_001',
+            data: {
+              rigged_character_glb: {
+                url: 'https://v3.fal.media/files/test/meshy_poll.glb',
+              },
+              animation_glb: {
+                url: 'https://v3.fal.media/files/test/meshy_poll.glb',
+              },
+              rig_task_id: 'task_poll_only_001',
+            },
+          };
+        },
+      },
+    },
+  });
+
+  try {
+    const { token } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: 'test-passcode-999' }),
+      })
+    ).json()) as { token: string };
+
+    // Diagnostics reports webhookConfigured: false (polling mode)
+    const diag = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/diagnostics`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { webhookConfigured: boolean };
+    assert.equal(diag.webhookConfigured, false);
+
+    // Upload + Rodin submit + authenticated server-side poll completion + approve v1
+    const mp = createMultipartPngPayload('vance', createValidPngBuffer(256, 256));
+    const { upload } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/upload`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': mp.contentType,
+        },
+        body: mp.body,
+      })
+    ).json()) as { upload: { uploadId: string } };
+
+    const { approval: rodinApr } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/approvals`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          endpoint: RODIN_V25_ENDPOINT,
+          commentatorId: 'vance',
+          uploadIds: [upload.uploadId],
+          settings: {},
+        }),
+      })
+    ).json()) as { approval: { approvalId: string } };
+
+    const { job: rodinJob } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/generate`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          approvalId: rodinApr.approvalId,
+          commentatorId: 'vance',
+          uploadIds: [upload.uploadId],
+          settings: {},
+        }),
+      })
+    ).json()) as { job: { id: string } };
+
+    const polledRodin = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/jobs/${rodinJob.id}?poll=1`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { job: { state: string } };
+    assert.equal(polledRodin.job.state, 'COMPLETED');
+
+    await fetch(`${srv.baseUrl}/api/character-lab/jobs/${rodinJob.id}/approve-asset`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ activateImmediately: false }),
+    });
+
+    // Meshy submit + authenticated server-side poll completion
+    const { approval: rigApr } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/approvals`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          endpoint: MESHY_RIGGING_ENDPOINT,
+          commentatorId: 'vance',
+          sourceAssetVersion: 1,
+          settings: { enable_animation: true, animation_action_id: 0 },
+        }),
+      })
+    ).json()) as { approval: { approvalId: string } };
+
+    const { job: rigJob } = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/rig`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          approvalId: rigApr.approvalId,
+          commentatorId: 'vance',
+          sourceAssetVersion: 1,
+          settings: { enable_animation: true, animation_action_id: 0 },
+        }),
+      })
+    ).json()) as { job: { id: string } };
+
+    const polledRig = (await (
+      await fetch(`${srv.baseUrl}/api/character-lab/jobs/${rigJob.id}?poll=1`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { job: { state: string } };
+    assert.equal(polledRig.job.state, 'COMPLETED');
+
+    // Neither Rodin nor Meshy received a webhookUrl
+    assert.deepEqual(observedWebhookOptions, [undefined, undefined]);
+  } finally {
+    await srv.close();
+    ws.cleanup();
+  }
 });

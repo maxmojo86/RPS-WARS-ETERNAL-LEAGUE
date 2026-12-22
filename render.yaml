@@ -1,0 +1,62 @@
+# RPS WARS: THE ETERNAL LEAGUE — Render Blueprint (Node.js Web Service)
+# NOTE: Do NOT deploy automatically. Review persistent disk / external DB choices first.
+# IMPORTANT: Render Free web services use EPHEMERAL local disks that reset on every restart/deploy.
+# Paid Character Lab generation (Rodin v2.5 / Meshy Rigging) intentionally FAILS CLOSED in production
+# when CHARACTER_LAB_STORAGE_DURABLE is not "true" (public broadcast remains 100% operational).
+
+services:
+  - type: web
+    name: rpsn-eternal-league
+    runtime: node
+    plan: starter # Starter or higher required if attaching a Render Persistent Disk
+    region: oregon
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    # Uncomment disk block when running on a paid Render plan with persistent SQLite + asset storage:
+    # disk:
+    #   name: rpsn-character-lab-data
+    #   mountPath: /var/data/rpsn
+    #   sizeGB: 5
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.24.0
+      - key: CHARACTER_LAB_TRUST_PROXY
+        value: "1"
+      # Secrets — set manually in Render Dashboard (NEVER commit to git)
+      - key: FAL_KEY
+        sync: false
+      - key: CHARACTER_LAB_PASSCODE
+        sync: false
+      # Non-overridable paid billing & safety defaults (ALL LOCKED OFF BY DEFAULT)
+      - key: CHARACTER_LAB_ENABLED
+        value: "false"
+      - key: CHARACTER_LAB_RIGGING_ENABLED
+        value: "false"
+      - key: CHARACTER_LAB_DAILY_LIMIT
+        value: "1"
+      - key: CHARACTER_LAB_RIGGING_DAILY_LIMIT
+        value: "1"
+      - key: CHARACTER_LAB_DAILY_BUDGET_USD
+        value: "2.00"
+      # Persistence safety gate:
+      # Keep "false" on Render Free (ephemeral disk -> paid generation fails closed).
+      # Set "true" ONLY when mounted to a durable Render Persistent Disk or external DB.
+      - key: CHARACTER_LAB_STORAGE_DURABLE
+        value: "false"
+      - key: CHARACTER_LAB_DATA_DIR
+        value: /var/data/rpsn/data
+      - key: CHARACTER_LAB_PUBLIC_ASSETS_DIR
+        value: /var/data/rpsn/public-assets/characters
+      # Optional public HTTPS webhook base URL (e.g. https://rpsn-eternal-league.onrender.com).
+      # Leave empty, missing, or "disabled" to use authenticated server-side fal queue polling.
+      - key: CHARACTER_LAB_WEBHOOK_BASE_URL
+        value: "disabled"
+      # Live broadcast imported commentator GLB swap flag (disabled by default; procedural fallback always active)
+      - key: CHARACTER_LAB_LIVE_IMPORTED_COMMENTATORS
+        value: "false"
+      # Never enable local bootstrap in production
+      - key: CHARACTER_LAB_ALLOW_LOCAL_BOOTSTRAP
+        value: "false"

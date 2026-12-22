@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
+import Busboy from 'busboy';
+import jpeg from 'jpeg-js';
+import { PNG } from 'pngjs';
 import type { CharacterLabErrorCode } from '../../shared/characterLabTypes.ts';
 
 export const MAX_REFERENCE_IMAGE_BYTES = 12 * 1024 * 1024; // 12 MB per image
@@ -34,32 +38,60 @@ export interface ValidatedImageInfo {
   height: number;
   sizeBytes: number;
   sha256: string;
+  pixelDecoded: boolean;
   warnings: string[];
 }
 
-function parsePngDimensions(buf: Buffer): { width: number; height: number } {
-  // PNG signature: 89 50 4E 47 0D 0A 1A 0A + IHDR length(4) + "IHDR"(4) + width(4) + height(4)
-  if (buf.length < 24) {
+function decodeAndVerifyPng(buf: Buffer): { width: number; height: number } {
+  if (buf.length < 24 || buf.toString('ascii', 12, 16) !== 'IHDR') {
     throw new ImageValidationError(
       'INVALID_IMAGE_FILE',
-      'PNG file is truncated or corrupted.',
-      'Export a complete PNG image (128x128 to 8192x8192 px).',
+      'PNG header is truncated or missing required IHDR chunk.',
+      'Re-save the reference image as a valid PNG (128x128 to 8192x8192 px).',
     );
   }
-  const chunkType = buf.toString('ascii', 12, 16);
-  if (chunkType !== 'IHDR') {
+  const headerWidth = buf.readUInt32BE(16);
+  const headerHeight = buf.readUInt32BE(20);
+  if (
+    headerWidth < MIN_IMAGE_DIMENSION ||
+    headerHeight < MIN_IMAGE_DIMENSION ||
+    headerWidth > MAX_IMAGE_DIMENSION ||
+    headerHeight > MAX_IMAGE_DIMENSION
+  ) {
+    throw new ImageValidationError(
+      'INVALID_IMAGE_DIMENSIONS',
+      `Image dimensions (${headerWidth}x${headerHeight} px) are outside the supported ${MIN_IMAGE_DIMENSION}x${MIN_IMAGE_DIMENSION} to ${MAX_IMAGE_DIMENSION}x${MAX_IMAGE_DIMENSION} px range.`,
+      'Crop or resize the character view between 128x128 px and 8192x8192 px.',
+    );
+  }
+
+  let decoded: { width: number; height: number; data: Buffer };
+  try {
+    decoded = PNG.sync.read(buf);
+  } catch (err) {
     throw new ImageValidationError(
       'INVALID_IMAGE_FILE',
-      'PNG header is missing required IHDR chunk.',
-      'Re-save the reference image as a standard PNG.',
+      `PNG pixel decoding failed: ${err instanceof Error ? err.message : 'corrupted PNG data'}.`,
+      'Re-export a clean, non-corrupted PNG image.',
     );
   }
-  const width = buf.readUInt32BE(16);
-  const height = buf.readUInt32BE(20);
-  return { width, height };
+
+  if (
+    decoded.width !== headerWidth ||
+    decoded.height !== headerHeight ||
+    decoded.data.length < decoded.width * decoded.height * 4
+  ) {
+    throw new ImageValidationError(
+      'INVALID_IMAGE_FILE',
+      'Decoded PNG pixel buffer does not match IHDR dimensions.',
+      'Re-export the reference image from your image editor.',
+    );
+  }
+
+  return { width: decoded.width, height: decoded.height };
 }
 
-function parseJpegDimensions(buf: Buffer): { width: number; height: number } {
+function decodeAndVerifyJpeg(buf: Buffer): { width: number; height: number } {
   if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8 || buf[2] !== 0xff) {
     throw new ImageValidationError(
       'INVALID_IMAGE_FILE',
@@ -68,61 +100,41 @@ function parseJpegDimensions(buf: Buffer): { width: number; height: number } {
     );
   }
 
-  let offset = 2;
-  while (offset + 4 <= buf.length) {
-    if (buf[offset] !== 0xff) {
-      offset += 1;
-      continue;
-    }
-    while (offset < buf.length && buf[offset] === 0xff) {
-      offset += 1;
-    }
-    if (offset >= buf.length) break;
-
-    const marker = buf[offset];
-    offset += 1;
-
-    // Standalone markers without length
-    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
-      continue;
-    }
-    if (offset + 2 > buf.length) break;
-    const segLen = buf.readUInt16BE(offset);
-    if (segLen < 2 || offset + segLen > buf.length) {
-      break;
-    }
-
-    // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11, SOF13..SOF15
-    const isSof =
-      (marker >= 0xc0 && marker <= 0xc3) ||
-      (marker >= 0xc5 && marker <= 0xc7) ||
-      (marker >= 0xc9 && marker <= 0xcb) ||
-      (marker >= 0xcd && marker <= 0xcf);
-
-    if (isSof) {
-      if (segLen < 7) {
-        throw new ImageValidationError(
-          'INVALID_IMAGE_FILE',
-          'Corrupted JPEG Start-Of-Frame segment.',
-          'Re-export the JPEG image from an image editor.',
-        );
-      }
-      const height = buf.readUInt16BE(offset + 3);
-      const width = buf.readUInt16BE(offset + 5);
-      return { width, height };
-    }
-
-    offset += segLen;
+  let decoded: { width: number; height: number; data: Uint8Array };
+  try {
+    decoded = jpeg.decode(buf, {
+      useTArray: true,
+      maxResolutionInMP: 68, // up to 8192x8192 (~67.1 MP)
+      maxMemoryUsageInMB: 300,
+    });
+  } catch (err) {
+    throw new ImageValidationError(
+      'INVALID_IMAGE_FILE',
+      `JPEG pixel decoding failed: ${err instanceof Error ? err.message : 'corrupted JPEG stream'}.`,
+      'Re-export a clean standard JPEG, PNG, or WebP image.',
+    );
   }
 
-  throw new ImageValidationError(
-    'INVALID_IMAGE_FILE',
-    'Could not read image dimensions from JPEG file.',
-    'Ensure the file is a valid standard JPEG image.',
-  );
+  if (
+    !decoded ||
+    decoded.width <= 0 ||
+    decoded.height <= 0 ||
+    decoded.data.byteLength < decoded.width * decoded.height * 4
+  ) {
+    throw new ImageValidationError(
+      'INVALID_IMAGE_FILE',
+      'Decoded JPEG pixel buffer is empty or truncated.',
+      'Re-export a valid JPEG image.',
+    );
+  }
+
+  return { width: decoded.width, height: decoded.height };
 }
 
-function parseWebpDimensions(buf: Buffer): { width: number; height: number } {
+function verifyWebpContainerAndDimensions(buf: Buffer): {
+  width: number;
+  height: number;
+} {
   if (
     buf.length < 30 ||
     buf.toString('ascii', 0, 4) !== 'RIFF' ||
@@ -135,14 +147,27 @@ function parseWebpDimensions(buf: Buffer): { width: number; height: number } {
     );
   }
 
+  const riffDeclaredSize = buf.readUInt32LE(4) + 8;
+  if (riffDeclaredSize > buf.length + 1 || riffDeclaredSize < 24) {
+    throw new ImageValidationError(
+      'INVALID_IMAGE_FILE',
+      'WebP RIFF chunk size does not match file length (truncated or malformed file).',
+      'Re-export the reference image as a valid PNG, JPEG, or WebP.',
+    );
+  }
+
   const chunkHeader = buf.toString('ascii', 12, 16);
+  const chunkPayloadLen = buf.readUInt32LE(16);
+  if (20 + chunkPayloadLen > buf.length) {
+    throw new ImageValidationError(
+      'INVALID_IMAGE_FILE',
+      `WebP ${chunkHeader} chunk payload is truncated.`,
+      'Re-save the image as PNG or standard WebP.',
+    );
+  }
+
   if (chunkHeader === 'VP8 ') {
-    // Lossy VP8: frame tag(3) + start code 9D 01 2A at offset 23..25, width(uint16LE) at 26, height(uint16LE) at 28
-    if (
-      buf[23] !== 0x9d ||
-      buf[24] !== 0x01 ||
-      buf[25] !== 0x2a
-    ) {
+    if (buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) {
       throw new ImageValidationError(
         'INVALID_IMAGE_FILE',
         'Invalid VP8 bitstream signature in WebP image.',
@@ -155,7 +180,6 @@ function parseWebpDimensions(buf: Buffer): { width: number; height: number } {
   }
 
   if (chunkHeader === 'VP8L') {
-    // Lossless VP8L: signature 0x2f at byte 20, packed 14-bit width-1 & 14-bit height-1 at 21..24
     if (buf[20] !== 0x2f) {
       throw new ImageValidationError(
         'INVALID_IMAGE_FILE',
@@ -170,9 +194,27 @@ function parseWebpDimensions(buf: Buffer): { width: number; height: number } {
   }
 
   if (chunkHeader === 'VP8X') {
-    // Extended VP8X: 24-bit width-1 at 24..26, 24-bit height-1 at 27..29
     const width = (buf[24] | (buf[25] << 8) | (buf[26] << 16)) + 1;
     const height = (buf[27] | (buf[28] << 8) | (buf[29] << 16)) + 1;
+    // Verify at least one image bitstream chunk follows VP8X
+    let cursor = 20 + chunkPayloadLen + (chunkPayloadLen % 2);
+    let hasBitstream = false;
+    while (cursor + 8 <= buf.length) {
+      const fourcc = buf.toString('ascii', cursor, cursor + 4);
+      const len = buf.readUInt32LE(cursor + 4);
+      if (fourcc === 'VP8 ' || fourcc === 'VP8L') {
+        hasBitstream = true;
+        break;
+      }
+      cursor += 8 + len + (len % 2);
+    }
+    if (!hasBitstream) {
+      throw new ImageValidationError(
+        'INVALID_IMAGE_FILE',
+        'Extended WebP (VP8X) contains no valid VP8/VP8L image bitstream.',
+        'Re-export the image as PNG or standard WebP.',
+      );
+    }
     return { width, height };
   }
 
@@ -184,8 +226,9 @@ function parseWebpDimensions(buf: Buffer): { width: number; height: number } {
 }
 
 /**
- * Inspects actual magic bytes, MIME consistency, byte size, pixel dimensions,
- * and collage/atlas aspect heuristics for a Character Lab reference upload.
+ * Inspects actual magic bytes, MIME consistency, byte size, real pixel decoding
+ * (pngjs/jpeg-js + WebP bitstream verification), pixel dimensions, and collage
+ * aspect heuristics for a Character Lab reference upload.
  */
 export function validateReferenceImageBuffer(
   buf: Buffer,
@@ -211,6 +254,7 @@ export function validateReferenceImageBuffer(
 
   let detectedMime: AllowedImageMime | null = null;
   let dims: { width: number; height: number };
+  let pixelDecoded = false;
 
   if (
     buf.length >= 8 &&
@@ -224,7 +268,8 @@ export function validateReferenceImageBuffer(
     buf[7] === 0x0a
   ) {
     detectedMime = 'image/png';
-    dims = parsePngDimensions(buf);
+    dims = decodeAndVerifyPng(buf);
+    pixelDecoded = true;
   } else if (
     buf.length >= 3 &&
     buf[0] === 0xff &&
@@ -232,14 +277,16 @@ export function validateReferenceImageBuffer(
     buf[2] === 0xff
   ) {
     detectedMime = 'image/jpeg';
-    dims = parseJpegDimensions(buf);
+    dims = decodeAndVerifyJpeg(buf);
+    pixelDecoded = true;
   } else if (
     buf.length >= 12 &&
     buf.toString('ascii', 0, 4) === 'RIFF' &&
     buf.toString('ascii', 8, 12) === 'WEBP'
   ) {
     detectedMime = 'image/webp';
-    dims = parseWebpDimensions(buf);
+    dims = verifyWebpContainerAndDimensions(buf);
+    pixelDecoded = true;
   } else {
     throw new ImageValidationError(
       'INVALID_IMAGE_FILE',
@@ -276,7 +323,10 @@ export function validateReferenceImageBuffer(
   }
 
   const aspect = dims.width / dims.height;
-  if (aspect > MAX_COLLAGE_ASPECT_RATIO || aspect < 1 / MAX_COLLAGE_ASPECT_RATIO) {
+  if (
+    aspect > MAX_COLLAGE_ASPECT_RATIO ||
+    aspect < 1 / MAX_COLLAGE_ASPECT_RATIO
+  ) {
     throw new ImageValidationError(
       'MULTI_CHARACTER_COLLAGE_SUSPECTED',
       `Extreme aspect ratio (${dims.width}x${dims.height} px) resembles a multi-view turnaround strip, multi-character collage, or texture atlas.`,
@@ -304,6 +354,7 @@ export function validateReferenceImageBuffer(
     height: dims.height,
     sizeBytes: buf.length,
     sha256,
+    pixelDecoded,
     warnings,
   };
 }
@@ -319,111 +370,154 @@ export interface ParsedMultipartUpload {
 }
 
 /**
- * Parses a multipart/form-data buffer with strict byte bounds and zero external dependencies.
+ * Streaming multipart/form-data parser backed by maintained `busboy`.
+ * Enforces file size limit (12 MB), single file count, and field size limits
+ * during streaming without buffering unbounded payloads into memory.
  */
-export function parseMultipartFormData(
-  rawBody: Buffer,
-  contentTypeHeader: string | undefined,
-): ParsedMultipartUpload {
-  if (!contentTypeHeader || !contentTypeHeader.toLowerCase().includes('multipart/form-data')) {
-    throw new ImageValidationError(
-      'INVALID_IMAGE_FILE',
-      'Upload request must use Content-Type: multipart/form-data.',
-      'Submit the image file using FormData.',
-    );
-  }
-
-  const boundaryMatch = contentTypeHeader.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
-  const boundary = (boundaryMatch?.[1] ?? boundaryMatch?.[2])?.trim();
-  if (!boundary || boundary.length > 200) {
-    throw new ImageValidationError(
-      'INVALID_IMAGE_FILE',
-      'Missing or invalid multipart boundary header.',
-      'Retry the image upload from the Character Lab file picker.',
-    );
-  }
-
-  const delimiter = Buffer.from(`--${boundary}`, 'utf8');
-  const headerSep = Buffer.from('\r\n\r\n', 'utf8');
-
-  const fields: Record<string, string> = {};
-  let parsedFile: ParsedMultipartUpload['file'] = null;
-
-  let cursor = rawBody.indexOf(delimiter);
-  if (cursor === -1) {
-    throw new ImageValidationError(
-      'INVALID_IMAGE_FILE',
-      'Multipart body contained no valid boundary segments.',
-      'Select a valid PNG, JPEG, or WebP file and retry.',
-    );
-  }
-
-  let partCount = 0;
-  while (cursor !== -1 && partCount < 16) {
-    partCount += 1;
-    const partStart = cursor + delimiter.length;
+export function parseMultipartUploadStream(
+  req: IncomingMessage,
+): Promise<ParsedMultipartUpload> {
+  return new Promise((resolve, reject) => {
+    const contentType = req.headers['content-type'];
     if (
-      partStart + 2 <= rawBody.length &&
-      rawBody[partStart] === 0x2d &&
-      rawBody[partStart + 1] === 0x2d
+      typeof contentType !== 'string' ||
+      !contentType.toLowerCase().includes('multipart/form-data')
     ) {
-      break; // "--boundary--" closing marker
+      reject(
+        new ImageValidationError(
+          'INVALID_IMAGE_FILE',
+          'Upload request must use Content-Type: multipart/form-data.',
+          'Submit the image file using FormData.',
+        ),
+      );
+      return;
     }
 
-    const afterCrLf =
-      rawBody[partStart] === 0x0d && rawBody[partStart + 1] === 0x0a
-        ? partStart + 2
-        : partStart;
+    let settled = false;
+    const fail = (err: ImageValidationError) => {
+      if (settled) return;
+      settled = true;
+      req.unpipe();
+      req.resume();
+      reject(err);
+    };
 
-    const nextDelimiter = rawBody.indexOf(delimiter, afterCrLf);
-    if (nextDelimiter === -1) break;
-
-    const headerEnd = rawBody.indexOf(headerSep, afterCrLf);
-    if (headerEnd === -1 || headerEnd >= nextDelimiter) {
-      cursor = nextDelimiter;
-      continue;
+    let bb: ReturnType<typeof Busboy>;
+    try {
+      bb = Busboy({
+        headers: req.headers,
+        limits: {
+          fileSize: MAX_REFERENCE_IMAGE_BYTES,
+          files: 1,
+          fields: 10,
+          fieldSize: 2048,
+          parts: 12,
+        },
+      });
+    } catch (err) {
+      fail(
+        new ImageValidationError(
+          'INVALID_IMAGE_FILE',
+          `Invalid multipart headers: ${err instanceof Error ? err.message : 'malformed boundary'}`,
+          'Retry uploading the reference image.',
+        ),
+      );
+      return;
     }
 
-    const rawHeaders = rawBody.toString('utf8', afterCrLf, headerEnd);
-    let contentEnd = nextDelimiter;
-    if (
-      contentEnd >= 2 &&
-      rawBody[contentEnd - 2] === 0x0d &&
-      rawBody[contentEnd - 1] === 0x0a
-    ) {
-      contentEnd -= 2;
-    }
-    const partBuffer = rawBody.subarray(headerEnd + 4, contentEnd);
+    const fields: Record<string, string> = {};
+    let parsedFile: ParsedMultipartUpload['file'] = null;
+    let fileLimitHit = false;
 
-    const dispMatch = rawHeaders.match(/content-disposition:\s*form-data;([^\r\n]+)/i);
-    if (dispMatch) {
-      const dispParams = dispMatch[1];
-      const nameMatch = dispParams.match(/\bname="([^"]+)"/i);
-      const fileNameMatch = dispParams.match(/\bfilename="([^"]*)"/i);
-      const fieldName = nameMatch?.[1] ?? '';
+    bb.on('field', (name, val) => {
+      fields[name] = String(val).slice(0, 512);
+    });
 
-      if (fileNameMatch) {
-        const typeMatch = rawHeaders.match(/content-type:\s*([^\r\n;]+)/i);
-        const safeFileName =
-          fileNameMatch[1]
-            .replace(/[/\\]/g, '_')
-            .replace(/[^\w.\- ()]/g, '_')
-            .slice(0, 120) || 'reference.png';
-        if (!parsedFile) {
-          parsedFile = {
-            fieldName,
-            fileName: safeFileName,
-            mimeType: (typeMatch?.[1] ?? 'application/octet-stream').trim().toLowerCase(),
-            buffer: Buffer.from(partBuffer),
-          };
+    bb.on('file', (fieldName, stream, info) => {
+      const safeFileName =
+        (info.filename || 'reference.png')
+          .replace(/[/\\]/g, '_')
+          .replace(/[^\w.\- ()]/g, '_')
+          .slice(0, 120) || 'reference.png';
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+
+      stream.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_REFERENCE_IMAGE_BYTES) {
+          fileLimitHit = true;
+          stream.resume();
+          return;
         }
-      } else if (fieldName) {
-        fields[fieldName] = partBuffer.toString('utf8').slice(0, 512);
+        chunks.push(chunk);
+      });
+
+      stream.on('limit', () => {
+        fileLimitHit = true;
+        stream.resume();
+      });
+
+      stream.on('end', () => {
+        if (fileLimitHit) return;
+        parsedFile = {
+          fieldName,
+          fileName: safeFileName,
+          mimeType: (info.mimeType || 'application/octet-stream')
+            .trim()
+            .toLowerCase(),
+          buffer: Buffer.concat(chunks, totalBytes),
+        };
+      });
+    });
+
+    bb.on('filesLimit', () => {
+      fail(
+        new ImageValidationError(
+          'INVALID_IMAGE_FILE',
+          'Upload one reference image file per request.',
+          'Submit each reference image individually.',
+        ),
+      );
+    });
+
+    bb.on('error', (err) => {
+      fail(
+        new ImageValidationError(
+          'INVALID_IMAGE_FILE',
+          `Multipart stream parsing failed: ${err instanceof Error ? err.message : String(err)}`,
+          'Re-select the image file and retry upload.',
+        ),
+      );
+    });
+
+    bb.on('close', () => {
+      if (settled) return;
+      if (fileLimitHit) {
+        fail(
+          new ImageValidationError(
+            'IMAGE_TOO_LARGE',
+            'Uploaded image exceeds the 12 MB maximum limit.',
+            'Resize or compress the reference image below 12 MB before uploading.',
+            413,
+          ),
+        );
+        return;
       }
-    }
+      settled = true;
+      resolve({ fields, file: parsedFile });
+    });
 
-    cursor = nextDelimiter;
-  }
+    req.on('error', (err) => {
+      fail(
+        new ImageValidationError(
+          'INVALID_IMAGE_FILE',
+          `Upload request interrupted: ${err.message}`,
+          'Retry uploading the reference image.',
+        ),
+      );
+    });
 
-  return { fields, file: parsedFile };
+    req.pipe(bb);
+  });
 }

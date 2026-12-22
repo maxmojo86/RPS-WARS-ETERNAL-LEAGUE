@@ -19,6 +19,8 @@ import { OVERTIME_START_SEC } from '../simulation/battleSim';
 import { broadcastHealthMonitor } from '../broadcast/healthMonitor';
 import { FACTION_LIST, FACTIONS } from '../simulation/leagueData';
 import { AthleteModelFactory, AthleteRig } from './athleteModels';
+import { RpsnCharacterAnimationDirector } from './characterAnimationDirector';
+import { CharacterAssetRegistry } from './characterAssetRegistry';
 import { MikeCheckReporter } from './mikeCheckModel';
 import { TheHandReferee } from './refereeModel';
 import { buildChampionshipStadium, StadiumResources } from './stadiumBuilder';
@@ -109,6 +111,10 @@ export class BroadcastEngine {
   private cinematicShotIndex = 0;
   private reducedMotion = false;
   private reducedEffects = false;
+  private voiceMuted = false;
+  private characterAnimationDirector: RpsnCharacterAnimationDirector;
+  private characterAssetRegistry: CharacterAssetRegistry;
+  private assetManifestPollAccum = 0;
   private orbitYawOffset = 0;
   private dragging = false;
   private lastPointerX = 0;
@@ -216,6 +222,15 @@ export class BroadcastEngine {
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.stadium = buildChampionshipStadium(maxAniso, this.isSoftwareGl);
     this.scene.add(this.stadium.group);
+
+    // 6a. Feature-flagged Live Commentator Asset Registry & Deterministic Animation Director
+    // Disabled by default on server; zero fal calls; procedural rigs stay visible unless approved GLB passes validation
+    this.characterAnimationDirector = new RpsnCharacterAnimationDirector();
+    this.characterAssetRegistry = new CharacterAssetRegistry(
+      this.stadium.commentators,
+      this.characterAnimationDirector,
+    );
+    void this.characterAssetRegistry.refreshFromPublicManifest();
 
     // 6b. Mount "The Hand" 3D Neutral Referee
     this.referee = new TheHandReferee(maxAniso);
@@ -387,6 +402,10 @@ export class BroadcastEngine {
 
   public setTargetFps(fps: number): void {
     this.targetFps = Math.max(15, Math.min(60, fps));
+  }
+
+  public setVoiceMuted(muted: boolean): void {
+    this.voiceMuted = muted;
   }
 
   public setBroadcastQuality(quality: BroadcastQualityId): void {
@@ -801,12 +820,35 @@ export class BroadcastEngine {
     this.stadium.crowdMesh.instanceMatrix.needsUpdate = true;
 
     // 4. Animate the 3 Commentators in the 3D Broadcast Booth
+    // Periodically check public read-only approved commentator manifest & apply swaps ONLY at safe phase boundaries
+    this.assetManifestPollAccum += dt;
+    if (this.assetManifestPollAccum >= 45) {
+      this.assetManifestPollAccum = 0;
+      void this.characterAssetRegistry.refreshFromPublicManifest();
+    }
+    if (snap) {
+      this.characterAssetRegistry.applySafePhaseBoundarySwaps(snap.phase);
+    }
+
+    // Drive deterministic 12-state RPSN Character Animation Director for any active imported commentator GLBs
+    this.characterAnimationDirector.updateFromSnapshot(dt, snap, {
+      voiceMuted: this.voiceMuted,
+      reducedMotion: this.reducedMotion,
+      reducedEffects: this.reducedEffects,
+    });
+
     const activeSpeaker: CommentatorId | null = snap?.activeSpeaker ?? null;
     (['vance', 'mara', 'brix'] as CommentatorId[]).forEach((cid) => {
       const rig = this.stadium.commentators[cid];
       const isSpeaking = activeSpeaker === cid;
-      const t = this.elapsed;
+      rig.tallyMat.emissiveIntensity = isSpeaking ? 2.4 : 0.12;
 
+      // Keep existing procedural animation when commentator is in procedural fallback mode
+      if (this.characterAssetRegistry.isImportedActive(cid)) {
+        return;
+      }
+
+      const t = this.elapsed;
       if (isSpeaking) {
         rig.upperBody.rotation.x = THREE.MathUtils.damp(
           rig.upperBody.rotation.x,
@@ -818,7 +860,6 @@ export class BroadcastEngine {
         rig.head.rotation.x = Math.sin(t * 7.5) * 0.09;
         rig.leftArm.rotation.x = -0.95 + Math.sin(t * 6.0) * 0.38;
         rig.rightArm.rotation.x = -0.95 + Math.cos(t * 5.2) * 0.42;
-        rig.tallyMat.emissiveIntensity = 2.4;
       } else {
         // Subtle listening nods & glances toward active speaker
         const lookYaw =
@@ -842,7 +883,6 @@ export class BroadcastEngine {
         rig.head.rotation.x = Math.sin(t * 1.6 + rig.baseX) * 0.04;
         rig.leftArm.rotation.x = THREE.MathUtils.damp(rig.leftArm.rotation.x, -0.72, 5, dt);
         rig.rightArm.rotation.x = THREE.MathUtils.damp(rig.rightArm.rotation.x, -0.72, 5, dt);
-        rig.tallyMat.emissiveIntensity = 0.12;
       }
     });
 
@@ -1291,6 +1331,8 @@ export class BroadcastEngine {
       'webglcontextrestored',
       this.onContextRestored,
     );
+    this.characterAssetRegistry.dispose();
+    this.characterAnimationDirector.dispose();
     this.referee.dispose();
     this.mikeCheck.dispose();
     this.disturbancePropGeos.forEach((g) => g.dispose());

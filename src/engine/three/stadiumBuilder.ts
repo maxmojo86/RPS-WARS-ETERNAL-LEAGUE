@@ -30,6 +30,7 @@ export interface CommentatorRig {
   id: CommentatorId;
   root: THREE.Group;
   upperBody: THREE.Group;
+  importedSlot: THREE.Group;
   head: THREE.Group;
   leftArm: THREE.Group;
   rightArm: THREE.Group;
@@ -1019,6 +1020,11 @@ function buildCommentatorRig(
   upperBody.position.set(0, 0.85, 0);
   root.add(upperBody);
 
+  // Reserved slot for optional feature-flagged approved GLB commentator replacement
+  const importedSlot = new THREE.Group();
+  importedSlot.visible = false;
+  root.add(importedSlot);
+
   // Broad or tailored torso depending on commentator
   const shoulderScale = id === 'brix' ? 1.18 : id === 'mara' ? 0.88 : 1.0;
   const torsoGeo = new THREE.BoxGeometry(0.76 * shoulderScale, 0.86, 0.42);
@@ -1115,6 +1121,7 @@ function buildCommentatorRig(
     id,
     root,
     upperBody,
+    importedSlot,
     head,
     leftArm,
     rightArm,

@@ -1,71 +1,103 @@
-import {
-  CHARACTER_LAB_APPROVAL_TOKEN,
-  type CharacterLabConfigResponse,
-  type CharacterLabJobError,
-  type CharacterLabJobRecord,
-  type CommentatorAssetManifest,
-  type GlbInspectionReport,
-  type RodinV25Input,
-  type UploadedReferenceImage,
+import type {
+  ActiveCommentatorPointer,
+  CharacterLabConfigResponse,
+  CharacterLabEndpoint,
+  CharacterLabJobError,
+  CharacterLabJobRecord,
+  CommentatorAssetManifest,
+  GlbInspectionReport,
+  LocalCachedArtifact,
+  PublicBroadcastCommentatorAssetsResponse,
+  ServerApprovalRecord,
+  UploadedReferenceImage,
 } from '../shared/characterLabTypes';
 import type { BroadcastSpeakerId } from '../types/league';
-
-export class CharacterLabApiError extends Error {
-  public readonly code: string;
-  public readonly remedy: string;
-  public readonly httpStatus: number;
-  public readonly job?: CharacterLabJobRecord;
-
-  constructor(params: {
-    code: string;
-    message: string;
-    remedy: string;
-    httpStatus: number;
-    job?: CharacterLabJobRecord;
-  }) {
-    super(params.message);
-    this.name = 'CharacterLabApiError';
-    this.code = params.code;
-    this.remedy = params.remedy;
-    this.httpStatus = params.httpStatus;
-    this.job = params.job;
-  }
-}
 
 export interface AuthStatusResponse {
   authenticated: boolean;
   operatorId: string | null;
+  authMode: 'env_passcode' | 'local_bootstrap' | null;
   expiresAt: number | null;
-  requiresBootstrapClaim: boolean;
+  environmentMode: 'production' | 'development';
+  locked: boolean;
+  lockReason: string | null;
   envPasscodeConfigured: boolean;
+  requiresBootstrapClaim: boolean;
+  canBootstrapClaim: boolean;
 }
 
-async function parseApiJson<T>(res: Response): Promise<T> {
-  let payload: unknown = null;
-  try {
-    payload = await res.json();
-  } catch {
-    // Non-JSON error response
-  }
+export interface OperatorDiagnosticsResponse {
+  environmentMode: 'production' | 'development';
+  nodeVersion: string;
+  storageBackend: string;
+  storageDurable: boolean;
+  storeHealthy: boolean;
+  storeError: string | null;
+  activeSessionCount: number;
+  falKeyConfigured: boolean;
+  webhookConfigured: boolean;
+  envRodinEnabled: boolean;
+  envRiggingEnabled: boolean;
+  uiDisarmed: boolean;
+  liveImportedCommentatorsEnabled: boolean;
+  dailySpending: {
+    dayKey: string;
+    rodinCountToday: number;
+    riggingCountToday: number;
+    totalReservedSpendUsd: number;
+    activeUnresolvedCount: number;
+  };
+  limits: {
+    rodinDailyLimit: number;
+    riggingDailyLimit: number;
+    dailyBudgetUsd: number;
+    maxGlbBytes: number;
+  };
+  sdkRetryPolicyNote: string;
+  recentAuditEvents: Array<{
+    jobId: string;
+    endpoint: string;
+    commentatorId: string;
+    timestamp: number;
+    operatorId: string;
+    action: string;
+    detail: string;
+  }>;
+}
 
+export class CharacterLabApiError extends Error {
+  public readonly status: number;
+  public readonly details?: CharacterLabJobError;
+  public readonly existingJob?: CharacterLabJobRecord;
+
+  constructor(
+    status: number,
+    message: string,
+    details?: CharacterLabJobError,
+    existingJob?: CharacterLabJobRecord,
+  ) {
+    super(message);
+    this.name = 'CharacterLabApiError';
+    this.status = status;
+    this.details = details;
+    this.existingJob = existingJob;
+  }
+}
+
+async function parseJsonResponse<T>(res: Response): Promise<T> {
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: CharacterLabJobError;
+    existingJob?: CharacterLabJobRecord;
+  } & T;
   if (!res.ok) {
-    const obj = (payload ?? {}) as {
-      error?: CharacterLabJobError;
-      job?: CharacterLabJobRecord;
-    };
-    throw new CharacterLabApiError({
-      code: obj.error?.code ?? `HTTP_${res.status}`,
-      message:
-        obj.error?.message ?? `Request failed with HTTP ${res.status}.`,
-      remedy:
-        obj.error?.remedy ??
-        'Verify your operator session and server configuration.',
-      httpStatus: res.status,
-      job: obj.job,
-    });
+    throw new CharacterLabApiError(
+      res.status,
+      data.error?.message ?? `Request failed with HTTP ${res.status}`,
+      data.error,
+      data.existingJob,
+    );
   }
-
-  return payload as T;
+  return data;
 }
 
 function authHeaders(token: string | null): Record<string, string> {
@@ -77,10 +109,10 @@ export const characterLabApi = {
     const res = await fetch('/api/character-lab/auth/status', {
       headers: authHeaders(token),
     });
-    return parseApiJson<AuthStatusResponse>(res);
+    return parseJsonResponse<AuthStatusResponse>(res);
   },
 
-  async claimOperator(
+  async claimBootstrap(
     operatorId: string,
     passcode: string,
   ): Promise<{ token: string; operatorId: string; expiresAt: number }> {
@@ -89,241 +121,296 @@ export const characterLabApi = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ operatorId, passcode }),
     });
-    return parseApiJson(res);
+    return parseJsonResponse(res);
   },
 
   async login(
-    operatorId: string,
     passcode: string,
-  ): Promise<{ token: string; operatorId: string; expiresAt: number }> {
+  ): Promise<{
+    token: string;
+    operatorId: string;
+    authMode: string;
+    expiresAt: number;
+  }> {
     const res = await fetch('/api/character-lab/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ operatorId, passcode }),
+      body: JSON.stringify({ passcode }),
     });
-    return parseApiJson(res);
+    return parseJsonResponse(res);
   },
 
   async logout(token: string | null): Promise<void> {
     await fetch('/api/character-lab/auth/logout', {
       method: 'POST',
       headers: authHeaders(token),
+    }).catch(() => undefined);
+  },
+
+  async revokeAllSessions(token: string): Promise<{ revokedCount: number }> {
+    const res = await fetch('/api/character-lab/auth/revoke-all', {
+      method: 'POST',
+      headers: authHeaders(token),
     });
+    return parseJsonResponse(res);
   },
 
   async getConfig(token: string): Promise<CharacterLabConfigResponse> {
     const res = await fetch('/api/character-lab/config', {
       headers: authHeaders(token),
     });
-    return parseApiJson<CharacterLabConfigResponse>(res);
+    return parseJsonResponse(res);
   },
 
-  async setCostControlMasterSwitch(
+  async setUiDisarmed(
     token: string,
-    generationMasterEnabled: boolean,
-  ): Promise<{ generationMasterEnabled: boolean }> {
+    uiDisarmed: boolean,
+  ): Promise<{
+    ok: boolean;
+    uiDisarmed: boolean;
+    envRodinEnabled: boolean;
+    envRiggingEnabled: boolean;
+  }> {
     const res = await fetch('/api/character-lab/config/cost-controls', {
       method: 'POST',
       headers: {
-        ...authHeaders(token),
         'Content-Type': 'application/json',
+        ...authHeaders(token),
       },
-      body: JSON.stringify({ generationMasterEnabled }),
+      body: JSON.stringify({ uiDisarmed }),
     });
-    return parseApiJson(res);
+    return parseJsonResponse(res);
   },
 
-  uploadReferenceImage(params: {
-    token: string;
-    commentatorId: BroadcastSpeakerId;
-    file: File;
-    onProgress?: (percent: number) => void;
-  }): Promise<{ upload: UploadedReferenceImage }> {
-    return new Promise((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/character-lab/upload', true);
-      xhr.setRequestHeader('Authorization', `Bearer ${params.token}`);
-
-      xhr.upload.onprogress = (evt) => {
-        if (evt.lengthComputable && params.onProgress) {
-          const pct = Math.min(99, Math.round((evt.loaded / evt.total) * 100));
-          params.onProgress(pct);
-        }
-      };
-
-      xhr.onload = () => {
-        let parsed: {
-          upload?: UploadedReferenceImage;
-          error?: CharacterLabJobError;
-        } = {};
-        try {
-          parsed = JSON.parse(xhr.responseText || '{}');
-        } catch {
-          // ignore parse error
-        }
-
-        if (xhr.status >= 200 && xhr.status < 300 && parsed.upload) {
-          params.onProgress?.(100);
-          resolve({ upload: parsed.upload });
-          return;
-        }
-
-        reject(
-          new CharacterLabApiError({
-            code: parsed.error?.code ?? `HTTP_${xhr.status}`,
-            message:
-              parsed.error?.message ??
-              `Reference image upload failed (HTTP ${xhr.status}).`,
-            remedy:
-              parsed.error?.remedy ??
-              'Check image format (PNG, JPEG, WebP) and size (<= 12 MB).',
-            httpStatus: xhr.status,
-          }),
-        );
-      };
-
-      xhr.onerror = () => {
-        reject(
-          new CharacterLabApiError({
-            code: 'INTERNAL_ERROR',
-            message: 'Network interruption while uploading reference image.',
-            remedy: 'Check local server connectivity and retry uploading the file.',
-            httpStatus: 0,
-          }),
-        );
-      };
-
-      const form = new FormData();
-      form.append('commentatorId', params.commentatorId);
-      form.append('file', params.file, params.file.name);
-      xhr.send(form);
+  async uploadReferenceImage(
+    token: string,
+    commentatorId: BroadcastSpeakerId,
+    file: File,
+  ): Promise<{ upload: UploadedReferenceImage }> {
+    const form = new FormData();
+    form.append('commentatorId', commentatorId);
+    form.append('file', file, file.name);
+    const res = await fetch('/api/character-lab/upload', {
+      method: 'POST',
+      headers: authHeaders(token),
+      body: form,
     });
+    return parseJsonResponse(res);
   },
 
-  async submitGeneration(params: {
-    token: string;
-    commentatorId: BroadcastSpeakerId;
-    input: RodinV25Input;
-    operatorApprovedPaidGeneration: boolean;
-  }): Promise<{ job: CharacterLabJobRecord }> {
+  async issueApproval(
+    token: string,
+    payload: {
+      endpoint: CharacterLabEndpoint;
+      commentatorId: BroadcastSpeakerId;
+      uploadIds?: string[];
+      sourceAssetVersion?: number;
+      settings: Record<string, unknown>;
+    },
+  ): Promise<{
+    approval: ServerApprovalRecord;
+    quotedCostUsd: number;
+  }> {
+    const res = await fetch('/api/character-lab/approvals', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(token),
+      },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonResponse(res);
+  },
+
+  async submitRodinGeneration(
+    token: string,
+    payload: {
+      approvalId: string;
+      commentatorId: BroadcastSpeakerId;
+      uploadIds: string[];
+      settings: Record<string, unknown>;
+    },
+  ): Promise<{ job: CharacterLabJobRecord }> {
     const res = await fetch('/api/character-lab/generate', {
       method: 'POST',
       headers: {
-        ...authHeaders(params.token),
         'Content-Type': 'application/json',
+        ...authHeaders(token),
       },
-      body: JSON.stringify({
-        commentatorId: params.commentatorId,
-        input: params.input,
-        operatorApprovedPaidGeneration: params.operatorApprovedPaidGeneration,
-        approvalToken: params.operatorApprovedPaidGeneration
-          ? CHARACTER_LAB_APPROVAL_TOKEN
-          : '',
-      }),
+      body: JSON.stringify(payload),
     });
-    return parseApiJson(res);
+    return parseJsonResponse(res);
+  },
+
+  async submitMeshyRigging(
+    token: string,
+    payload: {
+      approvalId: string;
+      commentatorId: BroadcastSpeakerId;
+      sourceAssetVersion: number;
+      settings: Record<string, unknown>;
+    },
+  ): Promise<{ job: CharacterLabJobRecord }> {
+    const res = await fetch('/api/character-lab/rig', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(token),
+      },
+      body: JSON.stringify(payload),
+    });
+    return parseJsonResponse(res);
   },
 
   async listJobs(token: string): Promise<{ jobs: CharacterLabJobRecord[] }> {
     const res = await fetch('/api/character-lab/jobs', {
       headers: authHeaders(token),
     });
-    return parseApiJson(res);
+    return parseJsonResponse(res);
   },
 
   async getJob(
     token: string,
     jobId: string,
+    poll = true,
   ): Promise<{ job: CharacterLabJobRecord }> {
     const res = await fetch(
-      `/api/character-lab/jobs/${encodeURIComponent(jobId)}`,
-      {
-        headers: authHeaders(token),
-      },
+      `/api/character-lab/jobs/${encodeURIComponent(jobId)}${poll ? '?poll=1' : ''}`,
+      { headers: authHeaders(token) },
     );
-    return parseApiJson(res);
+    return parseJsonResponse(res);
   },
 
-  async getJobResult(
+  async reconcileJob(
     token: string,
     jobId: string,
-  ): Promise<{
-    job: CharacterLabJobRecord;
-    result: NonNullable<CharacterLabJobRecord['result']>;
-  }> {
+    payload: {
+      action: 'attach_request_id' | 'confirm_not_enqueued';
+      requestId?: string;
+      reason?: string;
+    },
+  ): Promise<{ job: CharacterLabJobRecord }> {
     const res = await fetch(
-      `/api/character-lab/jobs/${encodeURIComponent(jobId)}/result`,
-      {
-        headers: authHeaders(token),
-      },
-    );
-    return parseApiJson(res);
-  },
-
-  async reconcileUnknownJob(params: {
-    token: string;
-    jobId: string;
-    action: 'attach_request_id' | 'confirm_not_enqueued';
-    requestId?: string;
-  }): Promise<{ job: CharacterLabJobRecord }> {
-    const res = await fetch(
-      `/api/character-lab/jobs/${encodeURIComponent(params.jobId)}/reconcile`,
+      `/api/character-lab/jobs/${encodeURIComponent(jobId)}/reconcile`,
       {
         method: 'POST',
         headers: {
-          ...authHeaders(params.token),
           'Content-Type': 'application/json',
+          ...authHeaders(token),
         },
-        body: JSON.stringify({
-          action: params.action,
-          requestId: params.requestId,
-        }),
+        body: JSON.stringify(payload),
       },
     );
-    return parseApiJson(res);
+    return parseJsonResponse(res);
   },
 
-  async fetchJobArtifactBytes(params: {
-    token: string;
-    jobId: string;
-    kind: 'glb' | 'texture';
-    textureIndex?: number;
-  }): Promise<ArrayBuffer> {
-    const query =
-      params.kind === 'texture'
-        ? `?kind=texture&index=${params.textureIndex ?? 0}`
-        : '?kind=glb';
+  async fetchPrivateJobArtifact(
+    token: string,
+    jobId: string,
+    kind?: LocalCachedArtifact['kind'],
+  ): Promise<ArrayBuffer> {
+    const query = kind ? `?kind=${encodeURIComponent(kind)}` : '';
     const res = await fetch(
-      `/api/character-lab/jobs/${encodeURIComponent(params.jobId)}/artifact${query}`,
-      {
-        headers: authHeaders(params.token),
-      },
+      `/api/character-lab/jobs/${encodeURIComponent(jobId)}/artifact${query}`,
+      { headers: authHeaders(token) },
     );
     if (!res.ok) {
-      await parseApiJson(res);
+      const errData = (await res.json().catch(() => ({}))) as {
+        error?: CharacterLabJobError;
+      };
+      throw new CharacterLabApiError(
+        res.status,
+        errData.error?.message ?? `Artifact fetch failed (HTTP ${res.status})`,
+        errData.error,
+      );
     }
     return res.arrayBuffer();
   },
 
-  async approveAndSaveAsset(params: {
-    token: string;
-    jobId: string;
-  }): Promise<{
-    job: CharacterLabJobRecord;
+  async fetchPublicVersionGlb(modelPath: string): Promise<ArrayBuffer> {
+    const res = await fetch(modelPath, { method: 'GET' });
+    if (!res.ok) {
+      throw new Error(`Could not load immutable asset (${res.status}).`);
+    }
+    return res.arrayBuffer();
+  },
+
+  async approveJobAsset(
+    token: string,
+    jobId: string,
+    options: {
+      artifactKind?: LocalCachedArtifact['kind'];
+      activateImmediately?: boolean;
+    } = {},
+  ): Promise<{
     manifest: CommentatorAssetManifest;
+    pointer: ActiveCommentatorPointer | null;
     inspection: GlbInspectionReport;
+    job: CharacterLabJobRecord;
   }> {
     const res = await fetch(
-      `/api/character-lab/jobs/${encodeURIComponent(params.jobId)}/approve-asset`,
+      `/api/character-lab/jobs/${encodeURIComponent(jobId)}/approve-asset`,
       {
         method: 'POST',
         headers: {
-          ...authHeaders(params.token),
           'Content-Type': 'application/json',
+          ...authHeaders(token),
         },
-        body: JSON.stringify({ approved: true }),
+        body: JSON.stringify(options),
       },
     );
-    return parseApiJson(res);
+    return parseJsonResponse(res);
+  },
+
+  async activateVersion(
+    token: string,
+    commentatorId: BroadcastSpeakerId,
+    version: number,
+  ): Promise<{ pointer: ActiveCommentatorPointer }> {
+    const res = await fetch(
+      `/api/character-lab/assets/${encodeURIComponent(commentatorId)}/activate`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders(token),
+        },
+        body: JSON.stringify({ version }),
+      },
+    );
+    return parseJsonResponse(res);
+  },
+
+  async rollbackVersion(
+    token: string,
+    commentatorId: BroadcastSpeakerId,
+    targetVersion?: number,
+  ): Promise<{ pointer: ActiveCommentatorPointer }> {
+    const res = await fetch(
+      `/api/character-lab/assets/${encodeURIComponent(commentatorId)}/rollback`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders(token),
+        },
+        body: JSON.stringify(
+          targetVersion !== undefined ? { targetVersion } : {},
+        ),
+      },
+    );
+    return parseJsonResponse(res);
+  },
+
+  async getDiagnostics(token: string): Promise<OperatorDiagnosticsResponse> {
+    const res = await fetch('/api/character-lab/diagnostics', {
+      headers: authHeaders(token),
+    });
+    return parseJsonResponse(res);
+  },
+
+  async getPublicBroadcastAssets(): Promise<PublicBroadcastCommentatorAssetsResponse> {
+    const res = await fetch('/api/broadcast/commentator-assets');
+    return parseJsonResponse(res);
   },
 };
