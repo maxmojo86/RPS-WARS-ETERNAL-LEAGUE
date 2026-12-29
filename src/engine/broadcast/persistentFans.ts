@@ -294,8 +294,98 @@ export function updatePersistentFansAfterMatch(
 }
 
 /**
+ * Merges server-approved Adopted Virtual Supporters into the persistent fan list
+ * strictly for cosmetic broadcast features (Mike Check, Fan Cam, crowd reactions).
+ * Never mutates simulation state or fabricates real-world personal statements.
+ */
+export function mergeAdoptedSupportersIntoFans(
+  fans: PersistentFan[],
+  adopted: Array<{
+    id: string;
+    basePersistentFanId: string | null;
+    displayName: string;
+    faction: FactionId;
+    favoriteAthleteId: string;
+    grandstandSection: string;
+    outfitStyle: string;
+    bannerCaption: string;
+    fictionalTagline: string;
+    attendanceCount: number;
+  }>,
+  athletes: AthleteProfile[],
+): PersistentFan[] {
+  if (!adopted || adopted.length === 0) return fans;
+  const byId = new Map<string, PersistentFan>();
+  for (const f of fans) byId.set(f.id, f);
+
+  for (const sup of adopted) {
+    const favAth =
+      athletes.find((a) => a.id === sup.favoriteAthleteId) ??
+      athletes.find((a) => a.faction === sup.faction) ??
+      athletes[0];
+    const targetId =
+      sup.basePersistentFanId && byId.has(sup.basePersistentFanId)
+        ? sup.basePersistentFanId
+        : `adopted_${sup.id}`;
+    const existing = byId.get(targetId);
+
+    if (existing) {
+      existing.name = sup.displayName;
+      existing.faction = sup.faction;
+      existing.section = sup.grandstandSection;
+      existing.favouriteAthleteId = favAth.id;
+      existing.favouriteAthleteName = favAth.name;
+      existing.costumeProp = sup.outfitStyle.replace(/_/g, ' ');
+      if (sup.bannerCaption) existing.catchphrase = sup.bannerCaption;
+      existing.matchesAttended = Math.max(existing.matchesAttended, sup.attendanceCount);
+      existing.isAdoptedSupporter = true;
+      existing.adoptedSupporterId = sup.id;
+      existing.outfitStyle = sup.outfitStyle;
+      existing.bannerCaption = sup.bannerCaption;
+      existing.fictionalProfileLabel = 'Fictionalized RPSN Virtual Supporter Profile';
+    } else {
+      const peer = fans.find((f) => f.faction === sup.faction) ?? fans[0];
+      const created: PersistentFan = {
+        id: targetId,
+        name: sup.displayName,
+        age: 29,
+        faction: sup.faction,
+        section: sup.grandstandSection,
+        personality: 'optimistic_superfan',
+        favouriteAthleteId: favAth.id,
+        favouriteAthleteName: favAth.name,
+        coachOpinion: 55,
+        relationship: {
+          otherFanId: peer?.id ?? 'fan_rock_01',
+          otherFanName: peer?.name ?? 'Marcus Stone',
+          relation: 'best_friend',
+        },
+        matchesAttended: Math.max(1, sup.attendanceCount),
+        seasonsAttended: 1,
+        broadcastAppearances: 0,
+        costumeProp: sup.outfitStyle.replace(/_/g, ' '),
+        catchphrase:
+          sup.bannerCaption ||
+          sup.fictionalTagline ||
+          `Backing ${FACTIONS[sup.faction].teamName} from ${sup.grandstandSection}!`,
+        interviewHistory: [],
+        isAdoptedSupporter: true,
+        adoptedSupporterId: sup.id,
+        outfitStyle: sup.outfitStyle,
+        bannerCaption: sup.bannerCaption,
+        fictionalProfileLabel: 'Fictionalized RPSN Virtual Supporter Profile',
+      };
+      fans.push(created);
+      byId.set(targetId, created);
+    }
+  }
+
+  return fans;
+}
+
+/**
  * Picks a contextual fan for Fan Cam / Mike Check interviews, favouring recurring
- * stadium personalities occasionally so viewers begin recognising regulars.
+ * stadium personalities and approved adopted virtual supporters.
  */
 export function pickContextualFan(
   fans: PersistentFan[],
@@ -311,6 +401,12 @@ export function pickContextualFan(
     if (narrow.length > 0) pool = narrow;
   }
   if (pool.length === 0) pool = fans;
+
+  // Highlight approved adopted virtual supporters cleanly in Fan Cam / Mike Check rotations
+  const adoptedPool = pool.filter((f) => f.isAdoptedSupporter);
+  if (adoptedPool.length > 0 && hashSeed(seed, 'fan_adopted_bias') % 100 < 40) {
+    return adoptedPool[hashSeed(seed, 'fan_adopted_pick') % adoptedPool.length];
+  }
 
   // 35% chance to revisit a recurring fan personality so viewers recognise regulars
   const regulars = pool.filter((f) => f.broadcastAppearances >= 1);

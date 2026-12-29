@@ -61,7 +61,8 @@ export type CinematicCameraShotId =
   | 'jumbotron_closeup'
   | 'player_tunnel_shot'
   | 'commentary_booth_reveal'
-  | 'championship_orbit';
+  | 'championship_orbit'
+  | 'fan_banner_showcase';
 
 export type StadiumLightingMood =
   | 'normal'
@@ -748,6 +749,11 @@ export interface PersistentFan {
   costumeProp: string;
   catchphrase: string;
   interviewHistory: FanInterviewRecord[];
+  isAdoptedSupporter?: boolean;
+  adoptedSupporterId?: string;
+  outfitStyle?: string;
+  bannerCaption?: string;
+  fictionalProfileLabel?: string;
 }
 
 export type FanEventType =

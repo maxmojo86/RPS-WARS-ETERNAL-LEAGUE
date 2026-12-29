@@ -4,6 +4,10 @@ import { ALL_BROADCAST_VOICES } from '../engine/broadcast/punditEngine';
 import { DOCTRINE_PROFILES, TACTIC_PROFILES } from '../engine/simulation/coachAI';
 import { FACTION_LIST, FACTIONS } from '../engine/simulation/leagueData';
 import { BroadcastSegment, KissCamOutcome } from '../types/league';
+import {
+  PROGRAMME_SPONSOR_PREPOSITIONS,
+  type ActiveStadiumSignageVisual,
+} from '../shared/fanzoneTypes';
 
 interface RPSNBroadcastOverlayProps {
   uiState: LeagueUIState;
@@ -46,9 +50,13 @@ function formatClock(seconds: number): string {
 function RPSNLogoSVG({
   programmeTitle,
   accentHex,
+  programmeSponsor,
+  preposition,
 }: {
   programmeTitle: string;
   accentHex: string;
+  programmeSponsor?: ActiveStadiumSignageVisual | null;
+  preposition?: string;
 }) {
   return (
     <div
@@ -64,13 +72,34 @@ function RPSNLogoSVG({
         <div className="font-display text-base font-black tracking-[0.12em] text-white">
           {programmeTitle}
         </div>
-        <div
-          className="text-[9px] font-bold tracking-[0.18em] uppercase mt-0.5"
-          style={{ color: accentHex }}
-        >
-          THE TESSERACT · ETERNAL LEAGUE · RULES v1.1
-        </div>
+        {programmeSponsor ? (
+          <div className="flex items-center gap-1.5 mt-0.5">
+            <span className="text-[9px] font-bold tracking-[0.12em] uppercase text-slate-400">
+              {preposition ?? 'Presented by'}
+            </span>
+            <span
+              className="text-[10px] font-black tracking-[0.12em] uppercase"
+              style={{ color: programmeSponsor.accentHex || accentHex }}
+            >
+              {programmeSponsor.brandName}
+            </span>
+          </div>
+        ) : (
+          <div
+            className="text-[9px] font-bold tracking-[0.18em] uppercase mt-0.5"
+            style={{ color: accentHex }}
+          >
+            THE TESSERACT · ETERNAL LEAGUE · RULES v1.1
+          </div>
+        )}
       </div>
+      {programmeSponsor?.assetUrl && (
+        <img
+          src={programmeSponsor.assetUrl}
+          alt={programmeSponsor.brandName}
+          className="h-7 max-w-[76px] object-contain pl-2 border-l border-slate-700/80 shrink-0"
+        />
+      )}
     </div>
   );
 }
@@ -95,6 +124,12 @@ export function RPSNBroadcastOverlay({
   } = snapshot;
 
   const programmeMeta = RPSN_PROGRAMMES[activeProgramme] ?? RPSN_PROGRAMMES.matchday;
+  const programmeSponsor =
+    uiState.commercialFeed?.programmeSponsors?.[activeProgramme] ?? null;
+  const lowerThirdSponsor =
+    uiState.commercialFeed?.stadiumSignage?.find(
+      (s) => s.stadiumPlacement === 'lower_third',
+    ) ?? null;
 
   const showRefereeGraphic =
     broadcastSegment === 'live_match' &&
@@ -308,6 +343,8 @@ export function RPSNBroadcastOverlay({
             <RPSNLogoSVG
               programmeTitle={programmeMeta.title}
               accentHex={programmeMeta.accentHex}
+              programmeSponsor={programmeSponsor}
+              preposition={PROGRAMME_SPONSOR_PREPOSITIONS[activeProgramme]}
             />
             {onExitBroadcast && (
               <button
@@ -1122,6 +1159,26 @@ export function RPSNBroadcastOverlay({
           </div>
 
           <div className="flex items-center gap-3 shrink-0 text-xs">
+            {lowerThirdSponsor && (
+              <div className="hidden md:flex items-center gap-1.5 pr-3 border-r border-slate-700/80">
+                {lowerThirdSponsor.assetUrl && (
+                  <img
+                    src={lowerThirdSponsor.assetUrl}
+                    alt={lowerThirdSponsor.brandName}
+                    className="h-4 max-w-[48px] object-contain"
+                  />
+                )}
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Partner
+                </span>
+                <span
+                  className="text-[11px] font-black uppercase tracking-wider"
+                  style={{ color: lowerThirdSponsor.accentHex }}
+                >
+                  {lowerThirdSponsor.brandName}
+                </span>
+              </div>
+            )}
             {snapshot.nextScheduled[0] && (
               <span className="hidden lg:inline text-slate-400 font-mono tabular-nums">
                 NEXT: S{snapshot.nextScheduled[0].season} W{snapshot.nextScheduled[0].week} M

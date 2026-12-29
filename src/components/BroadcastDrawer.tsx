@@ -23,7 +23,7 @@ interface BroadcastDrawerProps {
   onClose: () => void;
   uiState: LeagueUIState;
   onToggleFantasy: (athleteId: string) => { ok: boolean; error?: string };
-  onSetCaptain: (athleteId: string) => void;
+  onSetCaptain: (athleteId: string) => { ok: boolean; error?: string } | void;
   onFastForward: (count: number) => void;
   onResetLeague: () => void;
 }
@@ -44,7 +44,7 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
   const [fantasyError, setFantasyError] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
 
-  const { leagueState, athletes, matches, memory, fantasy, snapshot } = uiState;
+  const { leagueState, athletes, matches, memory, fantasy, snapshot, fantasyLocked } = uiState;
 
   const sortedStandings = useMemo(() => {
     return [...FACTION_LIST]
@@ -469,11 +469,16 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
               </div>
             </div>
 
-            {/* Salary Cap Bar */}
+            {/* Salary Cap Bar & Kickoff Lock Notice */}
             <div className="p-3 rounded-lg bg-[#0f172a] border border-slate-800 space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center justify-between text-xs gap-2">
                 <span className="text-slate-300 font-medium">
                   Active Roster ({fantasy.rosterIds.length}/6)
+                  {fantasyLocked && (
+                    <span className="ml-2 text-amber-400 font-semibold">
+                      · Locked for Live Match
+                    </span>
+                  )}
                 </span>
                 <span className="font-mono-num text-slate-200">
                   Salary ${usedSalary}M / ${fantasy.salaryCap}M
@@ -487,6 +492,11 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                   }}
                 />
               </div>
+              {fantasyLocked && (
+                <p className="text-[11px] text-amber-300/90 pt-0.5">
+                  Roster and captain are locked at kickoff. Points for this fixture are scored strictly against your kickoff lineup.
+                </p>
+              )}
               {fantasyError && (
                 <p className="text-xs text-rose-400 pt-1">{fantasyError}</p>
               )}
@@ -533,20 +543,32 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
-                            onClick={() => onSetCaptain(id)}
-                            className={`px-2 py-1 rounded text-[11px] font-medium cursor-pointer ${
+                            disabled={fantasyLocked}
+                            onClick={() => {
+                              const res = onSetCaptain(id);
+                              if (res && !res.ok && res.error) setFantasyError(res.error);
+                              else setFantasyError(null);
+                            }}
+                            className={`px-2 py-1 rounded text-[11px] font-medium ${
+                              fantasyLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                            } ${
                               isCap
                                 ? 'bg-amber-500 text-slate-950 font-semibold'
                                 : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                             }`}
-                            title="Set as 2x Captain"
+                            title={fantasyLocked ? 'Captain locked during live match' : 'Set as 2x Captain'}
                           >
                             {isCap ? '2x Cap' : 'Cap'}
                           </button>
                           <button
                             type="button"
+                            disabled={fantasyLocked}
                             onClick={() => handleFantasyClick(id)}
-                            className="px-2 py-1 rounded bg-slate-800 hover:bg-rose-900/70 text-[11px] text-slate-300 hover:text-rose-200 cursor-pointer"
+                            className={`px-2 py-1 rounded bg-slate-800 text-[11px] text-slate-300 ${
+                              fantasyLocked
+                                ? 'opacity-50 cursor-not-allowed'
+                                : 'hover:bg-rose-900/70 hover:text-rose-200 cursor-pointer'
+                            }`}
                           >
                             Drop
                           </button>
@@ -608,8 +630,11 @@ export const BroadcastDrawer: React.FC<BroadcastDrawerProps> = ({
                       </div>
                       <button
                         type="button"
+                        disabled={fantasyLocked}
                         onClick={() => handleFantasyClick(a.id)}
-                        className={`px-2.5 py-1 rounded text-xs font-medium shrink-0 cursor-pointer ${
+                        className={`px-2.5 py-1 rounded text-xs font-medium shrink-0 ${
+                          fantasyLocked ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                        } ${
                           drafted
                             ? 'bg-emerald-900/70 text-emerald-200 border border-emerald-700'
                             : 'bg-slate-800 hover:bg-sky-500 hover:text-slate-950 text-slate-100'

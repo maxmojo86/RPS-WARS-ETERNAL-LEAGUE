@@ -21,10 +21,12 @@ import { FACTION_LIST, FACTIONS } from '../simulation/leagueData';
 import { AthleteModelFactory, AthleteRig } from './athleteModels';
 import { RpsnCharacterAnimationDirector } from './characterAnimationDirector';
 import { CharacterAssetRegistry } from './characterAssetRegistry';
+import { FanzoneVisualsController } from './fanzoneVisuals';
 import { MikeCheckReporter } from './mikeCheckModel';
 import { TheHandReferee } from './refereeModel';
 import { buildChampionshipStadium, StadiumResources } from './stadiumBuilder';
 import { createContactShadowTexture } from './stadiumTextures';
+import type { ActiveBroadcastCommercialFeed } from '../../shared/fanzoneTypes';
 
 interface ParticleItem {
   active: boolean;
@@ -75,6 +77,10 @@ export const CINEMATIC_CAMERA_SHOTS: readonly CinematicCameraShotId[] = [
   'championship_orbit',
 ] as const;
 
+export const FANZONE_CAMERA_SHOTS: readonly CinematicCameraShotId[] = [
+  'fan_banner_showcase',
+] as const;
+
 export class BroadcastEngine {
   private container: HTMLElement;
   private renderer: THREE.WebGLRenderer;
@@ -114,6 +120,8 @@ export class BroadcastEngine {
   private voiceMuted = false;
   private characterAnimationDirector: RpsnCharacterAnimationDirector;
   private characterAssetRegistry: CharacterAssetRegistry;
+  private fanzoneVisuals: FanzoneVisualsController;
+  private activeCameraShotLabel = 'broadcast_wide';
   private assetManifestPollAccum = 0;
   private orbitYawOffset = 0;
   private dragging = false;
@@ -287,6 +295,15 @@ export class BroadcastEngine {
     // 7. Athlete Factory
     const shadowTex = createContactShadowTexture();
     this.athleteFactory = new AthleteModelFactory(shadowTex);
+
+    // 7b. Mount RPSN FANZONE 3D Visuals (approved athlete sponsors, Fan Wall banners, stadium ads)
+    this.fanzoneVisuals = new FanzoneVisualsController(
+      this.stadium,
+      this.athleteFactory,
+      maxAniso,
+    );
+    this.scene.add(this.fanzoneVisuals.group);
+    void this.fanzoneVisuals.refreshFeed();
 
     // 8. Pooled Elimination Particle Shards (180 instances)
     const shardGeo = new THREE.OctahedronGeometry(0.18, 0);
@@ -503,6 +520,35 @@ export class BroadcastEngine {
     }
   }
 
+  public subscribeCommercialFeed(
+    listener: (feed: ActiveBroadcastCommercialFeed) => void,
+  ): () => void {
+    return this.fanzoneVisuals.subscribeFeed(listener);
+  }
+
+  public refreshCommercialFeed(): void {
+    void this.fanzoneVisuals.refreshFeed(
+      this.latestSnapshot?.season,
+      this.latestSnapshot?.matchInWeek,
+    );
+  }
+
+  public recordProgrammeSponsorAcknowledgement(
+    campaignId: string,
+    placementId: string | null,
+    fixtureId: string,
+    season: number,
+    programmeId: LiveMatchSnapshot['activeProgramme'],
+  ): void {
+    this.fanzoneVisuals.recordProgrammeAcknowledgement(
+      campaignId,
+      placementId,
+      fixtureId,
+      season,
+      programmeId,
+    );
+  }
+
   public updateSnapshot(snapshot: LiveMatchSnapshot): void {
     const prevMatchId = this.latestSnapshot?.matchId;
     if (prevMatchId !== snapshot.matchId) {
@@ -681,6 +727,16 @@ export class BroadcastEngine {
           );
         }
       }
+
+      // 1a-2. Update approved RPSN FANZONE 3D banners, jersey sponsor decals & stadium ads
+      this.fanzoneVisuals.update(
+        dt,
+        this.elapsed,
+        snap,
+        this.athleteRigs,
+        this.activeCameraShotLabel,
+        this.reducedMotion,
+      );
 
       // Hexagonal overtime collapse perimeter + outer warning zone
       if (snap.overtimeActive && snap.phase === 'live_match') {
@@ -980,26 +1036,33 @@ export class BroadcastEngine {
         this.cinematicTimer = 0;
         this.cinematicShotIndex =
           (this.cinematicShotIndex + 1) % CINEMATIC_CAMERA_SHOTS.length;
+        this.fanzoneVisuals.advanceBannerShowcase();
       }
 
       if (isChampionshipPostMatch) {
         activeCinematic = 'championship_orbit';
+      } else if (seg === 'from_the_stands_feature') {
+        activeCinematic = 'fan_banner_showcase';
       } else if (seg === 'sportscenter_desk' || seg === 'intermission_slate') {
         const exteriorShots: CinematicCameraShotId[] = [
           'exterior_establishing',
           'outer_cube_orbit',
           'connecting_beam_flight',
+          'fan_banner_showcase',
           'inner_stadium_reveal',
         ];
         activeCinematic = exteriorShots[this.cinematicShotIndex % exteriorShots.length];
       } else if (seg === 'team_introductions') {
-        activeCinematic =
-          this.cinematicShotIndex % 2 === 0
-            ? 'player_tunnel_shot'
-            : 'grandstand_flythrough';
+        const introShots: CinematicCameraShotId[] = [
+          'player_tunnel_shot',
+          'fan_banner_showcase',
+          'grandstand_flythrough',
+        ];
+        activeCinematic = introShots[this.cinematicShotIndex % introShots.length];
       } else if (seg === 'pre_match_analysis') {
         const preShots: CinematicCameraShotId[] = [
           'exterior_establishing',
+          'fan_banner_showcase',
           'connecting_beam_flight',
           'jumbotron_closeup',
           'commentary_booth_reveal',
@@ -1015,6 +1078,7 @@ export class BroadcastEngine {
         const docShots: CinematicCameraShotId[] = [
           'outer_cube_orbit',
           'grandstand_flythrough',
+          'fan_banner_showcase',
           'inner_stadium_reveal',
           'championship_orbit',
         ];
@@ -1073,6 +1137,8 @@ export class BroadcastEngine {
     const yaw = this.orbitYawOffset;
     const t = this.elapsed * motionScale;
     const activeEdge = HEX_EDGES[this.autoSideIndex % HEX_EDGES.length];
+
+    this.activeCameraShotLabel = activeCinematic ?? effectiveMode;
 
     if (activeCinematic) {
       this.applyCinematicShot(activeCinematic, t, yaw, snap);
@@ -1312,6 +1378,23 @@ export class BroadcastEngine {
         _camTargetLook.set(0, snap?.phase === 'post_match' ? 16 : 12, 0);
         break;
       }
+      case 'fan_banner_showcase': {
+        const bannerTarget = this.fanzoneVisuals.getActiveBannerShowcaseTarget();
+        if (bannerTarget) {
+          _camTargetPos.set(
+            bannerTarget.cameraPos.x + Math.sin(t * 0.45) * 1.4,
+            bannerTarget.cameraPos.y + Math.cos(t * 0.35) * 0.5,
+            bannerTarget.cameraPos.z + Math.cos(t * 0.45) * 1.4,
+          );
+          _camTargetLook.copy(bannerTarget.lookAt);
+        } else {
+          const stands = this.stadium.grandstandFocusPoints;
+          const focus = stands[0] ?? new THREE.Vector3(0, 5, -24);
+          _camTargetPos.set(focus.x * 0.45, 9.5, focus.z * 0.45);
+          _camTargetLook.copy(focus);
+        }
+        break;
+      }
     }
   }
 
@@ -1333,6 +1416,7 @@ export class BroadcastEngine {
     );
     this.characterAssetRegistry.dispose();
     this.characterAnimationDirector.dispose();
+    this.fanzoneVisuals.dispose();
     this.referee.dispose();
     this.mikeCheck.dispose();
     this.disturbancePropGeos.forEach((g) => g.dispose());

@@ -707,6 +707,9 @@ export function generateMikeCheckInterview(
     });
     if (fan.interviewHistory.length > 8) fan.interviewHistory.length = 8;
 
+    const roleSuffix = fan.isAdoptedSupporter
+      ? ' · Adopted Virtual Supporter (Fictionalized Profile)'
+      : ` (${fan.matchesAttended} matches)`;
     const question = `Mike Check here in ${fan.section} with ${fan.name}! Give us the real pulse from the stands!`;
     const interview: MikeCheckInterviewState = {
       active: true,
@@ -714,7 +717,7 @@ export function generateMikeCheckInterview(
       subjectType: 'fan',
       subjectId: fan.id,
       subjectName: fan.name,
-      subjectRole: `${FACTIONS[fan.faction].name} Fan · ${fan.section} (${fan.matchesAttended} matches)`,
+      subjectRole: `${FACTIONS[fan.faction].name} Fan · ${fan.section}${roleSuffix}`,
       subjectFaction: fan.faction,
       question,
       answer: quote,
@@ -727,11 +730,11 @@ export function generateMikeCheckInterview(
       makeBroadcastLine('mike', question, 'high', 'from_the_stands', matchId, 'From The Stands'),
       makeBroadcastLine(
         fan.faction === 'rock' ? 'gideon' : fan.faction === 'paper' ? 'celeste' : 'tomas',
-        `${fan.name}: "${quote}"`,
+        `${fan.name}${fan.isAdoptedSupporter ? ' (Virtual Supporter Profile)' : ''}: "${quote}"`,
         'normal',
         'from_the_stands',
         matchId,
-        fan.section,
+        fan.isAdoptedSupporter ? 'Fictionalized Supporter Cam' : fan.section,
       ),
     ];
     return { interview, lines, interviewedFan: fan };
@@ -828,3 +831,44 @@ export function generateMikeCheckInterview(
   ];
   return { interview, lines, interviewedFan: null };
 }
+
+const PROGRAMME_TITLES: Record<RpsnProgrammeId, string> = {
+  matchday: 'RPSN Matchday',
+  the_final_cut: 'The Final Cut',
+  from_the_stands: 'From The Stands',
+  sportscenter: 'RPSN SportsCenter',
+  legends: 'RPSN Legends',
+};
+
+const PROGRAMME_PREPOSITIONS: Record<RpsnProgrammeId, string> = {
+  matchday: 'presented by',
+  the_final_cut: 'brought to you by',
+  from_the_stands: 'supported by',
+  sportscenter: 'powered by',
+  legends: 'in association with',
+};
+
+/**
+ * Generates a single concise broadcast programme transition acknowledgement
+ * for an approved title sponsor. Never repeats spam or breaks live play-by-play.
+ */
+export function buildProgrammeSponsorAcknowledgement(
+  programmeId: RpsnProgrammeId,
+  brandName: string,
+  tagline: string,
+  matchId: string,
+): CommentaryLine {
+  const voice: BroadcastSpeakerId =
+    programmeId === 'from_the_stands'
+      ? 'mike'
+      : programmeId === 'the_final_cut'
+        ? 'gideon'
+        : 'vance';
+  const showTitle = PROGRAMME_TITLES[programmeId] ?? 'RPSN';
+  const prep = PROGRAMME_PREPOSITIONS[programmeId] ?? 'presented by';
+  const cleanTagline = tagline.trim();
+  const suffix = cleanTagline ? ` — ${cleanTagline}.` : '.';
+  const text = `${showTitle} is ${prep} ${brandName}${suffix}`;
+  return makeBroadcastLine(voice, text, 'normal', programmeId, matchId, 'Programme Partner');
+}
+

@@ -39,6 +39,23 @@ export interface CommentatorRig {
   baseX: number;
 }
 
+export interface CommercialBannerAnchor {
+  position: THREE.Vector3;
+  rotationY: number;
+  width: number;
+  height: number;
+  faction: FactionId;
+  standIndex: number;
+  inwardNormal: THREE.Vector3;
+}
+
+export interface CrowdSeatAnchor {
+  position: THREE.Vector3;
+  rotationY: number;
+  faction: FactionId;
+  standIndex: number;
+}
+
 export interface StadiumResources {
   group: THREE.Group;
   ribbonBoard: DynamicRibbonBoard;
@@ -56,10 +73,14 @@ export interface StadiumResources {
   ) => void;
   commentators: Record<CommentatorId, CommentatorRig>;
   boothWorldCenter: THREE.Vector3;
+  boothBackdropMat: THREE.MeshStandardMaterial;
   tesseract: TesseractArchitectureResources;
   jumbotron: HypercubeJumbotron;
   lightingDirector: StadiumLightingDirector;
   grandstandFocusPoints: THREE.Vector3[];
+  grandstandRailingAnchors: CommercialBannerAnchor[];
+  grandstandUpperAnchors: CommercialBannerAnchor[];
+  crowdSeatAnchors: CrowdSeatAnchor[];
   tunnelFocusPoints: Record<FactionId, THREE.Vector3>;
   dispose: () => void;
 }
@@ -496,7 +517,12 @@ export function buildChampionshipStadium(
     return crowdRng / 4294967296;
   };
 
-  for (const edge of HEX_EDGES) {
+  const grandstandRailingAnchors: CommercialBannerAnchor[] = [];
+  const grandstandUpperAnchors: CommercialBannerAnchor[] = [];
+  const crowdSeatAnchors: CrowdSeatAnchor[] = [];
+
+  for (let standIdx = 0; standIdx < HEX_EDGES.length; standIdx++) {
+    const edge = HEX_EDGES[standIdx];
     const standGroup = new THREE.Group();
     standGroup.position.set(edge.midpoint.x, 0, edge.midpoint.z);
     standGroup.rotation.y = edge.meshRotationY;
@@ -512,6 +538,23 @@ export function buildChampionshipStadium(
         edge.midpoint.z + edge.outwardNormal.z * 8.5,
       ),
     );
+
+    // Record physically flush lower-concourse railing banner anchor facing inward toward the pitch
+    const railLocalZ = baseStandDist - tierDepth * 0.54;
+    const railLocalY = tierStepH * 0.5 + 0.28 + tierStepH * 0.85;
+    grandstandRailingAnchors.push({
+      position: new THREE.Vector3(
+        edge.midpoint.x + edge.outwardNormal.x * railLocalZ,
+        railLocalY,
+        edge.midpoint.z + edge.outwardNormal.z * railLocalZ,
+      ),
+      rotationY: Math.atan2(-edge.outwardNormal.x, -edge.outwardNormal.z),
+      width: 9.2,
+      height: 1.55,
+      faction: edge.faction,
+      standIndex: standIdx,
+      inwardNormal: new THREE.Vector3(-edge.outwardNormal.x, 0, -edge.outwardNormal.z),
+    });
 
     for (let t = 0; t < tierCount; t++) {
       // Split seating into Lower Bowl (t = 0..2) and Upper Geometric Deck (t = 3..5) separated by mid-concourse walkway
@@ -564,6 +607,16 @@ export function buildChampionshipStadium(
             ? edge.faction
             : FACTION_LIST[Math.floor(nextCrowdRand() * 3)];
         crowdSlots.push({ x: worldX, y: localY, z: worldZ, faction: fPick });
+
+        // Capture a distributed set of real spectator seat anchors for Fan Wall placards & flags
+        if ((t === 1 || t === 4) && (s === 3 || s === 7 || s === 10)) {
+          crowdSeatAnchors.push({
+            position: new THREE.Vector3(worldX, localY, worldZ),
+            rotationY: Math.atan2(-edge.outwardNormal.x, -edge.outwardNormal.z),
+            faction: edge.faction,
+            standIndex: standIdx,
+          });
+        }
       }
     }
 
@@ -604,11 +657,26 @@ export function buildChampionshipStadium(
     roofTrim.position.set(0, soffitY - 0.14, soffitZ - 3.05);
     standGroup.add(roofTrim);
 
-    // Supporter banners hung symmetrically beneath the upper gallery fascia
+    // Supporter banners hung symmetrically beneath the upper gallery fascia + record world anchors
     for (const bx of [-7.8, 0, 7.8]) {
       const banner = new THREE.Mesh(bannerGeo, accentMat);
       banner.position.set(bx, soffitY - 1.12, soffitZ - 2.6);
       standGroup.add(banner);
+
+      const bLocalZ = soffitZ - 2.75;
+      grandstandUpperAnchors.push({
+        position: new THREE.Vector3(
+          edge.midpoint.x + edge.tangent.x * bx + edge.outwardNormal.x * bLocalZ,
+          soffitY - 1.12,
+          edge.midpoint.z + edge.tangent.z * bx + edge.outwardNormal.z * bLocalZ,
+        ),
+        rotationY: Math.atan2(-edge.outwardNormal.x, -edge.outwardNormal.z),
+        width: 5.8,
+        height: 2.05,
+        faction: edge.faction,
+        standIndex: standIdx,
+        inwardNormal: new THREE.Vector3(-edge.outwardNormal.x, 0, -edge.outwardNormal.z),
+      });
     }
 
     // 4 structural steel rear columns + outward tie-in struts linking stands toward the inner cube frame
@@ -956,10 +1024,14 @@ export function buildChampionshipStadium(
     updateOvertimeVisuals,
     commentators: { vance, mara, brix },
     boothWorldCenter,
+    boothBackdropMat: backdropMat,
     tesseract,
     jumbotron,
     lightingDirector,
     grandstandFocusPoints,
+    grandstandRailingAnchors,
+    grandstandUpperAnchors,
+    crowdSeatAnchors,
     tunnelFocusPoints,
     dispose: () => {
       stadiumDisposed = true;

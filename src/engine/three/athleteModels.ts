@@ -1,10 +1,19 @@
 import * as THREE from 'three';
 import { FactionId, LiveAthleteState } from '../../types/league';
+import type { JerseySlot } from '../../shared/fanzoneTypes';
 import { FACTIONS } from '../simulation/leagueData';
 import {
   disposeJerseyCache,
   getJerseyBadgeTexture,
 } from './stadiumTextures';
+
+export interface SponsorPatchSlot {
+  mesh: THREE.Mesh;
+  material: THREE.MeshStandardMaterial;
+  baseWidth: number;
+  baseHeight: number;
+  appliedUrl: string | null;
+}
 
 export interface AthleteRig {
   root: THREE.Group;
@@ -17,6 +26,7 @@ export interface AthleteRig {
   bladePivotR?: THREE.Object3D;
   contactShadow: THREE.Mesh;
   fantasyHalo: THREE.Mesh;
+  sponsorPatches: Record<JerseySlot, SponsorPatchSlot>;
   faction: FactionId;
   fallProgress: number;
 }
@@ -44,6 +54,8 @@ export class AthleteModelFactory {
   private headGeo = new THREE.OctahedronGeometry(0.24, 1);
   private haloGeo = new THREE.RingGeometry(0.76, 0.94, 24);
   private shadowGeo = new THREE.PlaneGeometry(1.7, 1.7);
+  private patchPlaneGeo = new THREE.PlaneGeometry(1, 1);
+  private ownedMaterials: THREE.Material[] = [];
 
   constructor(shadowTex: THREE.CanvasTexture) {
     this.mats = {
@@ -124,6 +136,70 @@ export class AthleteModelFactory {
     };
   }
 
+  private createSponsorPatchMesh(
+    baseWidth: number,
+    baseHeight: number,
+  ): SponsorPatchSlot {
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.42,
+      metalness: 0.08,
+      transparent: true,
+      alphaTest: 0.04,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.ownedMaterials.push(material);
+    const mesh = new THREE.Mesh(this.patchPlaneGeo, material);
+    mesh.scale.set(baseWidth, baseHeight, 1);
+    mesh.visible = false;
+    mesh.renderOrder = 3;
+    return {
+      mesh,
+      material,
+      baseWidth,
+      baseHeight,
+      appliedUrl: null,
+    };
+  }
+
+  public applySponsorTexture(
+    rig: AthleteRig,
+    slot: JerseySlot,
+    texture: THREE.Texture | null,
+    urlKey: string | null,
+    aspectRatio = 2.0,
+  ): void {
+    const patch = rig.sponsorPatches[slot];
+    if (!patch) return;
+    if (patch.appliedUrl === urlKey && Boolean(patch.material.map) === Boolean(texture)) {
+      return;
+    }
+    patch.appliedUrl = urlKey;
+    patch.material.map = texture;
+    patch.material.needsUpdate = true;
+
+    if (!texture) {
+      patch.mesh.visible = false;
+      return;
+    }
+
+    // Preserve natural logo aspect ratio inside the slot bounding box without stretching
+    const safeAspect = Math.max(0.35, Math.min(4.0, aspectRatio || 1.0));
+    const slotAspect = patch.baseWidth / patch.baseHeight;
+    let drawW = patch.baseWidth;
+    let drawH = patch.baseHeight;
+    if (safeAspect > slotAspect) {
+      drawH = patch.baseWidth / safeAspect;
+    } else {
+      drawW = patch.baseHeight * safeAspect;
+    }
+    patch.mesh.scale.set(drawW, drawH, 1);
+    patch.mesh.visible = true;
+  }
+
   public createAthleteRig(
     faction: FactionId,
     jerseyNumber: number,
@@ -153,13 +229,26 @@ export class AthleteModelFactory {
     rightLeg.position.set(0.2, 0.72, 0);
     bodyGroup.add(leftLeg, rightLeg);
 
-    // Jersey plate material
+    // Jersey number badge material (front chest & rear upper back — never obscured by sponsors)
     const jerseyTex = getJerseyBadgeTexture(faction, jerseyNumber);
     const jerseyMat = new THREE.MeshStandardMaterial({
       map: jerseyTex,
       roughness: 0.5,
       metalness: 0.15,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
     });
+    this.ownedMaterials.push(jerseyMat);
+
+    // 5 Surface-aligned sponsor decal slots (attached directly to bodyGroup, arms, and thigh)
+    const sponsorPatches: Record<JerseySlot, SponsorPatchSlot> = {
+      jersey_front: this.createSponsorPatchMesh(0.42, 0.18),
+      jersey_back: this.createSponsorPatchMesh(0.42, 0.17),
+      left_sleeve: this.createSponsorPatchMesh(0.2, 0.16),
+      right_sleeve: this.createSponsorPatchMesh(0.2, 0.16),
+      shorts: this.createSponsorPatchMesh(0.22, 0.12),
+    };
 
     let leftArm: THREE.Group;
     let rightArm: THREE.Group;
@@ -177,16 +266,30 @@ export class AthleteModelFactory {
       bodyGroup.add(torso);
 
       const chestPlate = new THREE.Mesh(
-        new THREE.BoxGeometry(0.68, 0.52, 0.44),
+        new THREE.BoxGeometry(0.68, 0.54, 0.44),
         this.mats.rockArmor,
       );
       chestPlate.position.set(0, 1.16, 0.06);
       chestPlate.castShadow = castShadow;
       bodyGroup.add(chestPlate);
 
-      const badge = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.36), jerseyMat);
-      badge.position.set(0, 1.16, 0.29);
+      // Front squad number sits upper-chest; front sponsor sits cleanly below on lower chest plate
+      const badge = new THREE.Mesh(new THREE.PlaneGeometry(0.26, 0.26), jerseyMat);
+      badge.position.set(0, 1.29, 0.292);
       bodyGroup.add(badge);
+
+      sponsorPatches.jersey_front.mesh.position.set(0, 1.03, 0.295);
+      bodyGroup.add(sponsorPatches.jersey_front.mesh);
+
+      // Rear squad number upper back; rear sponsor cleanly below squad number
+      const backBadge = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 0.28), jerseyMat);
+      backBadge.position.set(0, 1.28, -0.37);
+      backBadge.rotation.y = Math.PI;
+      bodyGroup.add(backBadge);
+
+      sponsorPatches.jersey_back.mesh.position.set(0, 1.01, -0.36);
+      sponsorPatches.jersey_back.mesh.rotation.y = Math.PI;
+      bodyGroup.add(sponsorPatches.jersey_back.mesh);
 
       // Angular granite shoulder pauldrons
       const pauldronGeo = new THREE.DodecahedronGeometry(0.26, 0);
@@ -218,6 +321,14 @@ export class AthleteModelFactory {
       rightArm = this.buildRockArm(castShadow);
       rightArm.position.set(0.52, 1.32, 0);
       bodyGroup.add(leftArm, rightArm);
+
+      sponsorPatches.left_sleeve.mesh.position.set(-0.145, -0.22, 0);
+      sponsorPatches.left_sleeve.mesh.rotation.y = -Math.PI / 2;
+      leftArm.add(sponsorPatches.left_sleeve.mesh);
+
+      sponsorPatches.right_sleeve.mesh.position.set(0.145, -0.22, 0);
+      sponsorPatches.right_sleeve.mesh.rotation.y = Math.PI / 2;
+      rightArm.add(sponsorPatches.right_sleeve.mesh);
     } else if (faction === 'paper') {
       // PAPER: Tall aerodynamic origami syndicate sentinel (8+ composite parts)
       const torso = new THREE.Mesh(
@@ -246,9 +357,22 @@ export class AthleteModelFactory {
       trimStripe.position.set(0, 1.46, -0.18);
       bodyGroup.add(trimStripe);
 
-      const badge = new THREE.Mesh(new THREE.PlaneGeometry(0.34, 0.34), jerseyMat);
-      badge.position.set(0, 1.18, 0.26);
+      const badge = new THREE.Mesh(new THREE.PlaneGeometry(0.25, 0.25), jerseyMat);
+      badge.position.set(0, 1.31, 0.255);
       bodyGroup.add(badge);
+
+      sponsorPatches.jersey_front.mesh.position.set(0, 1.04, 0.275);
+      bodyGroup.add(sponsorPatches.jersey_front.mesh);
+
+      // Rear squad number + sponsor below number aligned with angled capeFin surface
+      const backBadge = new THREE.Mesh(new THREE.PlaneGeometry(0.26, 0.26), jerseyMat);
+      backBadge.position.set(0, 1.32, -0.285);
+      backBadge.rotation.set(-0.22, Math.PI, 0);
+      bodyGroup.add(backBadge);
+
+      sponsorPatches.jersey_back.mesh.position.set(0, 1.01, -0.355);
+      sponsorPatches.jersey_back.mesh.rotation.set(-0.22, Math.PI, 0);
+      bodyGroup.add(sponsorPatches.jersey_back.mesh);
 
       // Crested aerodynamic helm
       const helm = new THREE.Mesh(this.headGeo, this.mats.paperCeramic);
@@ -273,6 +397,14 @@ export class AthleteModelFactory {
       rightArm = this.buildPaperArm(1, castShadow);
       rightArm.position.set(0.42, 1.38, 0);
       bodyGroup.add(leftArm, rightArm);
+
+      sponsorPatches.left_sleeve.mesh.position.set(-0.11, -0.22, 0);
+      sponsorPatches.left_sleeve.mesh.rotation.y = -Math.PI / 2;
+      leftArm.add(sponsorPatches.left_sleeve.mesh);
+
+      sponsorPatches.right_sleeve.mesh.position.set(0.11, -0.22, 0);
+      sponsorPatches.right_sleeve.mesh.rotation.y = Math.PI / 2;
+      rightArm.add(sponsorPatches.right_sleeve.mesh);
     } else {
       // SCISSORS: Sleek metallic crimson shear striker with articulated twin blades
       const torso = new THREE.Mesh(
@@ -291,9 +423,21 @@ export class AthleteModelFactory {
       spineFin.rotation.x = -0.6;
       bodyGroup.add(spineFin);
 
-      const badge = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.32), jerseyMat);
-      badge.position.set(0, 1.15, 0.25);
+      const badge = new THREE.Mesh(new THREE.PlaneGeometry(0.24, 0.24), jerseyMat);
+      badge.position.set(0, 1.28, 0.295);
       bodyGroup.add(badge);
+
+      sponsorPatches.jersey_front.mesh.position.set(0, 1.03, 0.265);
+      bodyGroup.add(sponsorPatches.jersey_front.mesh);
+
+      const backBadge = new THREE.Mesh(new THREE.PlaneGeometry(0.24, 0.24), jerseyMat);
+      backBadge.position.set(0, 1.24, -0.32);
+      backBadge.rotation.y = Math.PI;
+      bodyGroup.add(backBadge);
+
+      sponsorPatches.jersey_back.mesh.position.set(0, 0.99, -0.29);
+      sponsorPatches.jersey_back.mesh.rotation.y = Math.PI;
+      bodyGroup.add(sponsorPatches.jersey_back.mesh);
 
       // Sharp twin-fin visor helmet
       const helm = new THREE.Mesh(this.headGeo, this.mats.scissorsSteel);
@@ -319,7 +463,20 @@ export class AthleteModelFactory {
       rightArm.position.set(0.42, 1.34, 0);
 
       bodyGroup.add(leftArm, rightArm);
+
+      sponsorPatches.left_sleeve.mesh.position.set(-0.105, -0.21, 0);
+      sponsorPatches.left_sleeve.mesh.rotation.y = -Math.PI / 2;
+      leftArm.add(sponsorPatches.left_sleeve.mesh);
+
+      sponsorPatches.right_sleeve.mesh.position.set(0.105, -0.21, 0);
+      sponsorPatches.right_sleeve.mesh.rotation.y = Math.PI / 2;
+      rightArm.add(sponsorPatches.right_sleeve.mesh);
     }
+
+    // Shorts sponsor attached cleanly to the right upper thigh (moves naturally with leg stride)
+    sponsorPatches.shorts.mesh.position.set(0.05, -0.18, 0.13);
+    sponsorPatches.shorts.mesh.rotation.y = 0.28;
+    rightLeg.add(sponsorPatches.shorts.mesh);
 
     return {
       root,
@@ -332,6 +489,7 @@ export class AthleteModelFactory {
       bladePivotR,
       contactShadow,
       fantasyHalo,
+      sponsorPatches,
       faction,
       fallProgress: 0,
     };
@@ -512,7 +670,10 @@ export class AthleteModelFactory {
     this.headGeo.dispose();
     this.haloGeo.dispose();
     this.shadowGeo.dispose();
+    this.patchPlaneGeo.dispose();
     Object.values(this.mats).forEach((m) => m.dispose());
+    this.ownedMaterials.forEach((m) => m.dispose());
+    this.ownedMaterials = [];
     disposeJerseyCache();
   }
 }

@@ -38,6 +38,7 @@ import { FanEventManager } from './broadcast/fanEventManager';
 import { broadcastHealthMonitor } from './broadcast/healthMonitor';
 import {
   ensurePersistentFans,
+  mergeAdoptedSupportersIntoFans,
   updatePersistentFansAfterMatch,
 } from './broadcast/persistentFans';
 import {
@@ -46,6 +47,7 @@ import {
   resolveSeasonTargetsForNewSeason,
 } from './broadcast/programmeDirector';
 import {
+  buildProgrammeSponsorAcknowledgement,
   ensureIndividualMemories,
   generateAftershowDebate,
   generateLegendsFeature,
@@ -56,6 +58,7 @@ import {
   recordFanIncidentInVoiceMemories,
   retrieveVerifiedMemorySnippet,
 } from './broadcast/punditEngine';
+import type { ActiveBroadcastCommercialFeed } from '../shared/fanzoneTypes';
 import { ProceduralCommentaryProvider } from './commentary/proceduralProvider';
 import { SpeechManager, SpeechManagerOptions } from './commentary/speechManager';
 import { CommentaryContext, ICommentaryProvider } from './commentary/types';
@@ -152,6 +155,8 @@ export interface LeagueUIState {
   sfxEnabled: boolean;
   catchupReport: OfflineCatchupReport | null;
   broadcastConfig: BroadcastConfig;
+  fantasyLocked: boolean;
+  commercialFeed: ActiveBroadcastCommercialFeed | null;
 }
 
 type StateListener = (state: LeagueUIState) => void;
@@ -299,6 +304,16 @@ export class LeagueController {
   private fastForwardInProgress = false;
   private currentMatchFinalized = false;
   private finalizedMatchIds = new Set<string>();
+  private lockedKickoffFantasy: {
+    matchId: string;
+    rosterIds: readonly string[];
+    captainId: string | null;
+  } | null = null;
+  private commercialFeed: ActiveBroadcastCommercialFeed | null = null;
+  private acknowledgedProgrammeSponsors = new Set<string>();
+  public onProgrammeSponsorAcknowledged:
+    | ((programmeId: RpsnProgrammeId, campaignId: string, placementId: string) => void)
+    | null = null;
 
   private commentaryProvider: ICommentaryProvider = new ProceduralCommentaryProvider();
   private speechManager: SpeechManager;
@@ -435,6 +450,18 @@ export class LeagueController {
 
   public getPersistentFans(): PersistentFan[] {
     return this.persistentFans;
+  }
+
+  public applyCommercialFeed(feed: ActiveBroadcastCommercialFeed): void {
+    this.commercialFeed = feed;
+    if (feed.adoptedSupporters && feed.adoptedSupporters.length > 0) {
+      this.persistentFans = mergeAdoptedSupportersIntoFans(
+        this.persistentFans,
+        feed.adoptedSupporters,
+        this.athletes,
+      );
+    }
+    this.notify();
   }
 
   public setCommentaryProvider(provider: ICommentaryProvider): void {
@@ -578,6 +605,34 @@ export class LeagueController {
     if (this.broadcastConfig.broadcastMode && nextProg !== prevProg) {
       this.audioEngine.playProgrammeSting(nextProg);
     }
+    // Emit a single concise approved programme title sponsor acknowledgement on transition
+    if (
+      segment !== 'live_match' &&
+      segment !== 'maintenance_slate' &&
+      this.commercialFeed?.programmeSponsors?.[nextProg]
+    ) {
+      const sponsor = this.commercialFeed.programmeSponsors[nextProg]!;
+      const ackKey = `${this.currentCommentaryMatchId || 'init'}:${nextProg}:${sponsor.campaignId}`;
+      if (!this.acknowledgedProgrammeSponsors.has(ackKey)) {
+        this.acknowledgedProgrammeSponsors.add(ackKey);
+        if (this.acknowledgedProgrammeSponsors.size > 120) {
+          this.acknowledgedProgrammeSponsors.clear();
+          this.acknowledgedProgrammeSponsors.add(ackKey);
+        }
+        const ackLine = buildProgrammeSponsorAcknowledgement(
+          nextProg,
+          sponsor.brandName,
+          sponsor.tagline,
+          this.currentCommentaryMatchId,
+        );
+        this.pushCommentary(ackLine);
+        this.onProgrammeSponsorAcknowledged?.(
+          nextProg,
+          sponsor.campaignId,
+          sponsor.placementId,
+        );
+      }
+    }
   }
 
   public getSnapshot(): LiveMatchSnapshot {
@@ -658,6 +713,8 @@ export class LeagueController {
       sfxEnabled: this.audioEngine.isEnabled(),
       catchupReport: this.catchupReport,
       broadcastConfig: { ...this.broadcastConfig },
+      fantasyLocked: this.phase === 'live_match',
+      commercialFeed: this.commercialFeed,
     };
   }
 
@@ -914,6 +971,11 @@ export class LeagueController {
 
     for (let i = 0; i < matchCount; i++) {
       const matchId = this.getStableMatchIdForCurrentSlot();
+      this.lockedKickoffFantasy = {
+        matchId,
+        rosterIds: [...this.fantasy.rosterIds],
+        captainId: this.fantasy.captainId,
+      };
       const { sim, archive } = runHeadlessMatch(
         matchId,
         this.leagueState.season,
@@ -1126,6 +1188,11 @@ export class LeagueController {
   private beginLiveMatch(): void {
     this.simAccumulator = 0;
     this.phase = 'live_match';
+    this.lockedKickoffFantasy = {
+      matchId: this.sim.matchId,
+      rosterIds: [...this.fantasy.rosterIds],
+      captainId: this.fantasy.captainId,
+    };
     this.setBroadcastSegment('live_match');
     this.mikeCheck = createInactiveMikeCheckState();
     this.phaseCountdown = 0;
@@ -2032,6 +2099,19 @@ export class LeagueController {
     }
 
     // 2. Update Athlete Career Stats & Unified Fantasy Scoring
+    // Strictly evaluate against the immutable kickoff roster snapshot when locked
+    const scoredRosterIds =
+      this.lockedKickoffFantasy && this.lockedKickoffFantasy.matchId === archive.id
+        ? this.lockedKickoffFantasy.rosterIds
+        : this.fantasy.rosterIds;
+    const scoredCaptainId =
+      this.lockedKickoffFantasy && this.lockedKickoffFantasy.matchId === archive.id
+        ? this.lockedKickoffFantasy.captainId
+        : this.fantasy.captainId;
+    if (this.lockedKickoffFantasy?.matchId === archive.id) {
+      this.lockedKickoffFantasy = null;
+    }
+
     const fantasyBreakdown: FantasyRosterState['lastMatchBreakdown'] = [];
     let fantasyEarned = 0;
 
@@ -2070,9 +2150,9 @@ export class LeagueController {
       profile.career.currentKillStreak =
         liveAth.matchElims > 0 ? profile.career.currentKillStreak + liveAth.matchElims : 0;
 
-      // Check Fantasy Roster membership using unified award calculator
-      if (this.fantasy.rosterIds.includes(profile.id)) {
-        const isCap = this.fantasy.captainId === profile.id;
+      // Check Fantasy Roster membership using immutable kickoff snapshot
+      if (scoredRosterIds.includes(profile.id)) {
+        const isCap = scoredCaptainId === profile.id;
         const award = calculateRosterAthleteFantasyAward(baseScore, {
           matchElims: liveAth.matchElims,
           alive: survived,
@@ -2353,7 +2433,26 @@ export class LeagueController {
   }
 
   // --- Fantasy Roster Management ---
+  public isFantasyLocked(): boolean {
+    return this.phase === 'live_match';
+  }
+
+  public getLockedKickoffFantasy(): {
+    matchId: string;
+    rosterIds: readonly string[];
+    captainId: string | null;
+  } | null {
+    return this.lockedKickoffFantasy;
+  }
+
   public toggleFantasyAthlete(athleteId: string): { ok: boolean; error?: string } {
+    if (this.phase === 'live_match') {
+      return {
+        ok: false,
+        error: 'Fantasy roster is locked during live match play. Edits reopen after the final whistle.',
+      };
+    }
+
     const idx = this.fantasy.rosterIds.indexOf(athleteId);
     if (idx >= 0) {
       const next = this.fantasy.rosterIds.filter((id) => id !== athleteId);
@@ -2394,11 +2493,20 @@ export class LeagueController {
     return { ok: true };
   }
 
-  public setFantasyCaptain(athleteId: string): void {
-    if (!this.fantasy.rosterIds.includes(athleteId)) return;
+  public setFantasyCaptain(athleteId: string): { ok: boolean; error?: string } {
+    if (this.phase === 'live_match') {
+      return {
+        ok: false,
+        error: 'Fantasy captain is locked during live match play.',
+      };
+    }
+    if (!this.fantasy.rosterIds.includes(athleteId)) {
+      return { ok: false, error: 'Athlete is not on your active roster.' };
+    }
     this.fantasy.captainId = athleteId;
     leagueDB.saveFantasyOnly(this.fantasy).catch(() => {});
     this.notify();
+    return { ok: true };
   }
 
   public async resetLeague(): Promise<void> {
@@ -2417,6 +2525,7 @@ export class LeagueController {
     this.memory = createInitialCommentatorMemory();
     ensureIndividualMemories(this.memory);
     this.fantasy = createInitialFantasyState(this.athletes);
+    this.lockedKickoffFantasy = null;
     this.persistentFans = ensurePersistentFans(null, this.athletes);
     this.matches = [];
     this.finalizedMatchIds.clear();

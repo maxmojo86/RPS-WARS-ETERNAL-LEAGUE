@@ -60,3 +60,18 @@ This guide covers deploying **RPS WARS: THE ETERNAL LEAGUE** (including the priv
 8. Set `CHARACTER_LAB_ENABLED=false` and `CHARACTER_LAB_RIGGING_ENABLED=true`, redeploy, open **Skeletal Rigging**, select `vance` **v1**, verify humanoid checklist, keep defaults (`height_meters=1.7`, standard skeleton, `include_fingers=false`, `enable_animation=true`, `animation_action_id=0`), request single-use approval (`$0.32`), and submit.
 9. Compare **v1 Source Mesh vs Rigged GLB** side-by-side in **Mesh Inspection** / **Animation Preview**, verify valid skin weights & bones, approve as immutable **v2**, and activate pointer to **v2**.
 10. Set `CHARACTER_LAB_RIGGING_ENABLED=false` (lock spending back off), enable `CHARACTER_LAB_LIVE_IMPORTED_COMMENTATORS=true`, verify booth swap occurs at a `pre_match`/`post_match` boundary in **Broadcast Preview** and OBS mode, and confirm rollback to **v1** or procedural fallback works cleanly.
+
+## 6. RPSN FANZONE & Commercial Manager Production Configuration
+
+- **Package Lock Alignment**: The repository standardizes on `npm` with a committed `package-lock.json` matching `npm ci && npm run build` in `render.yaml` (`bun.lock` removed).
+- **Independent Commercial Admin Auth**: `/commercial-admin` and `/api/commercial-admin/*` use their own `CommercialAdminAuthManager` (`COMMERCIAL_ADMIN_PASSCODE`, `COMMERCIAL_ADMIN_ALLOW_LOCAL_BOOTSTRAP`), completely separate from Character Lab credentials.
+- **Public vs Private Artwork Separation**: Pending FanZone uploads are stored strictly in `FANZONE_DATA_DIR/private-assets/` and require authenticated Commercial Manager Bearer access. Approved files are copied to `FANZONE_PUBLIC_ASSETS_DIR` (`/assets/fanzone/...`) and immediately unlinked on rejection, suspension, or emergency removal.
+- **Additional Environment Variables**:
+  - `COMMERCIAL_ADMIN_PASSCODE`: Required in production to sign into `/commercial-admin`.
+  - `COMMERCIAL_ADMIN_ALLOW_LOCAL_BOOTSTRAP`: Set to `false` in production (ignored when `NODE_ENV=production`).
+  - `FANZONE_DATA_DIR`: Persistent disk path for `fanzone.sqlite` and private pending uploads (e.g., `/var/data/rpsn/fanzone-data`).
+  - `FANZONE_PUBLIC_ASSETS_DIR`: Persistent disk path for approved public FanZone textures (e.g., `/var/data/rpsn/public-assets/fanzone`).
+- **Payments & Database Upgrade Path**:
+  - Checkout currently runs via `SandboxPaymentProvider` (no real payment charges). The `IPaymentProvider` interface (`src/server/fanzone/paymentProvider.ts`) is structured to plug in live **Stripe Checkout** (`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`) with server-side webhook verification once live billing is desired.
+  - The relational schema (`packages`, `fans`, `sponsors`, `assets`, `campaigns`, `placements`, `payments`, `adopted_supporters`, `exposure_events`, `audit_logs`) is structured for direct migration from local Node 22 SQLite WAL to hosted **Neon PostgreSQL**.
+

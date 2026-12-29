@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { Archive, Crosshair, MessageSquare, Radio, Trophy, Users } from 'lucide-react';
+import { Archive, Award, Crosshair, MessageSquare, Radio, Trophy, Users } from 'lucide-react';
 import { BroadcastDrawer, DrawerTab } from './components/BroadcastDrawer';
 import { BroadcastErrorBoundary } from './components/BroadcastErrorBoundary';
 import { CommentaryDock } from './components/CommentaryDock';
@@ -22,6 +22,7 @@ import {
   SchedulePresetId,
 } from './types/league';
 import { isPrivateCharacterLabRoute } from './shared/characterLabTypes';
+import { isCommercialAdminRoute, isFanZoneRoute } from './shared/fanzoneTypes';
 
 function parseBroadcastUrlConfig(): Partial<BroadcastConfig> {
   if (typeof window === 'undefined') return {};
@@ -84,8 +85,12 @@ function parseBroadcastUrlConfig(): Partial<BroadcastConfig> {
 const LazyCharacterLabApp = lazy(
   () => import('./characterLab/CharacterLabApp'),
 );
+const LazyFanZoneApp = lazy(() => import('./fanzone/FanZoneApp'));
+const LazyCommercialAdminApp = lazy(
+  () => import('./fanzone/CommercialAdminApp'),
+);
 
-function AppContent() {
+function AppContent({ onOpenFanZone }: { onOpenFanZone: () => void }) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<LeagueController | null>(null);
   const engineRef = useRef<BroadcastEngine | null>(null);
@@ -140,6 +145,20 @@ function AppContent() {
       );
     });
 
+    const unsubCommercial = engine.subscribeCommercialFeed((feed) => {
+      controller.applyCommercialFeed(feed);
+    });
+    controller.onProgrammeSponsorAcknowledged = (progId, campaignId, placementId) => {
+      const snap = controller.getSnapshot();
+      engine.recordProgrammeSponsorAcknowledgement(
+        campaignId,
+        placementId,
+        snap.matchId,
+        snap.season,
+        progId,
+      );
+    };
+
     controller.initialize().then(() => {
       engine.updateSnapshot(controller.getSnapshot());
       engine.setFantasyIds(controller.getUIState().fantasy.rosterIds);
@@ -148,6 +167,8 @@ function AppContent() {
 
     return () => {
       unsub();
+      unsubCommercial();
+      controller.onProgrammeSponsorAcknowledged = null;
       engine.dispose();
       controller.dispose();
       engineRef.current = null;
@@ -262,6 +283,15 @@ function AppContent() {
               aria-label="Broadcast Panels"
               className="pointer-events-auto flex items-center gap-1.5 bg-[#0b111e]/92 border border-slate-700/80 rounded-lg p-1.5 shadow-lg"
             >
+              <button
+                type="button"
+                onClick={onOpenFanZone}
+                title="Open RPSN FanZone — Sponsor Athletes, Fan Wall & Virtual Supporters"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer bg-amber-400 text-slate-950 hover:bg-amber-300"
+              >
+                <Award className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">FanZone</span>
+              </button>
               <button
                 type="button"
                 onClick={() => toggleBroadcastMode(true)}
@@ -468,15 +498,46 @@ function AppContent() {
   );
 }
 
-export default function App() {
-  const isLab =
-    typeof window !== 'undefined' &&
+type AppRouteView = 'broadcast' | 'character_lab' | 'fanzone' | 'commercial_admin';
+
+function resolveCurrentView(): AppRouteView {
+  if (typeof window === 'undefined') return 'broadcast';
+  if (
     isPrivateCharacterLabRoute(
       window.location.pathname,
       window.location.search,
-    );
+    )
+  ) {
+    return 'character_lab';
+  }
+  if (isCommercialAdminRoute(window.location)) return 'commercial_admin';
+  if (isFanZoneRoute(window.location)) return 'fanzone';
+  return 'broadcast';
+}
 
-  if (isLab) {
+export default function App() {
+  const [view, setView] = useState<AppRouteView>(() => resolveCurrentView());
+
+  useEffect(() => {
+    const onPopState = () => setView(resolveCurrentView());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigateTo = (target: Exclude<AppRouteView, 'character_lab'>) => {
+    const path =
+      target === 'fanzone'
+        ? '/fanzone'
+        : target === 'commercial_admin'
+          ? '/commercial-admin'
+          : '/';
+    if (typeof window !== 'undefined' && window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+    setView(target);
+  };
+
+  if (view === 'character_lab') {
     return (
       <BroadcastErrorBoundary>
         <Suspense
@@ -492,9 +553,47 @@ export default function App() {
     );
   }
 
+  if (view === 'fanzone') {
+    return (
+      <BroadcastErrorBoundary>
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#070b13] text-slate-300 flex items-center justify-center text-xs font-mono">
+              Loading RPSN FanZone...
+            </div>
+          }
+        >
+          <LazyFanZoneApp
+            onReturnToBroadcast={() => navigateTo('broadcast')}
+            onOpenCommercialAdmin={() => navigateTo('commercial_admin')}
+          />
+        </Suspense>
+      </BroadcastErrorBoundary>
+    );
+  }
+
+  if (view === 'commercial_admin') {
+    return (
+      <BroadcastErrorBoundary>
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#070b13] text-slate-300 flex items-center justify-center text-xs font-mono">
+              Loading private RPSN Commercial Manager...
+            </div>
+          }
+        >
+          <LazyCommercialAdminApp
+            onReturnToBroadcast={() => navigateTo('broadcast')}
+            onOpenFanZone={() => navigateTo('fanzone')}
+          />
+        </Suspense>
+      </BroadcastErrorBoundary>
+    );
+  }
+
   return (
     <BroadcastErrorBoundary>
-      <AppContent />
+      <AppContent onOpenFanZone={() => navigateTo('fanzone')} />
     </BroadcastErrorBoundary>
   );
 }

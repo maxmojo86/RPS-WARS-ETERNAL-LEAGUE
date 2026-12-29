@@ -11,12 +11,17 @@ import express, {
 import { createCharacterLabRuntime } from './src/server/characterLab/router.ts';
 import type { CharacterLabRouterDeps } from './src/server/characterLab/routerDeps.ts';
 import { redactSecrets } from './src/server/characterLab/security.ts';
+import {
+  createFanzoneRuntime,
+  type FanzoneRuntimeDeps,
+} from './src/server/fanzone/router.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export interface CreateServerOptions {
   characterLabDeps?: Partial<CharacterLabRouterDeps>;
+  fanzoneDeps?: FanzoneRuntimeDeps;
   mode?: 'development' | 'production' | 'api_only';
   trustProxy?: boolean | number | string;
 }
@@ -42,6 +47,7 @@ export async function createServerApp(
   app.set('trust proxy', resolveTrustProxySetting(options.trustProxy));
 
   const runtime = createCharacterLabRuntime(options.characterLabDeps);
+  const fanzoneRuntime = createFanzoneRuntime(options.fanzoneDeps);
 
   // Public health check endpoint for Render / load balancers (ZERO secrets exposed)
   app.get('/healthz', (_req: Request, res: Response) => {
@@ -84,6 +90,28 @@ export async function createServerApp(
 
   // Private Character Lab V2 API routes (no wildcard CORS, private no-store headers)
   app.use('/api/character-lab', runtime.router);
+
+  // Public read-only serving of explicitly approved RPSN FANZONE artwork ONLY
+  if (fs.existsSync(fanzoneRuntime.publicAssetsDir)) {
+    app.use(
+      '/assets/fanzone',
+      (_req: Request, res: Response, next: NextFunction) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        next();
+      },
+      express.static(fanzoneRuntime.publicAssetsDir, {
+        fallthrough: true,
+        etag: true,
+        maxAge: '1h',
+      }),
+    );
+  }
+
+  // RPSN FANZONE Public Portal & Broadcast Feed API
+  app.use('/api/fanzone', fanzoneRuntime.publicRouter);
+
+  // Private Authenticated RPSN Commercial Manager API (separate from Character Lab)
+  app.use('/api/commercial-admin', fanzoneRuntime.adminRouter);
 
   // Express error handler (handles oversized payloads & unexpected errors with secret redaction)
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {

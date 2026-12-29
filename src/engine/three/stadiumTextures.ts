@@ -540,11 +540,20 @@ export function createContactShadowTexture(): THREE.CanvasTexture {
   return tex;
 }
 
+export interface RibbonSponsorSlide {
+  campaignId: string;
+  brandName: string;
+  headlineText: string;
+  accentHex: string;
+}
+
 export class DynamicRibbonBoard {
   public canvas: HTMLCanvasElement;
   public ctx: CanvasRenderingContext2D;
   public texture: THREE.CanvasTexture;
   private lastSignature = '';
+  private sponsors: RibbonSponsorSlide[] = [];
+  private activeSponsorIdx = -1;
 
   constructor(maxAnisotropy: number) {
     this.canvas = document.createElement('canvas');
@@ -560,6 +569,26 @@ export class DynamicRibbonBoard {
     this.update(1, 1, 'pre_match', { rock: 11, paper: 11, scissors: 11 }, null);
   }
 
+  public setSponsorMessages(slides: RibbonSponsorSlide[]): void {
+    this.sponsors = slides;
+    if (slides.length === 0) {
+      this.activeSponsorIdx = -1;
+    }
+    this.lastSignature = '';
+  }
+
+  public setActiveSponsorSlot(elapsedSec: number): RibbonSponsorSlide | null {
+    if (this.sponsors.length === 0) {
+      this.activeSponsorIdx = -1;
+      return null;
+    }
+    // Alternate between live stadium telemetry (slot 0) and approved pitchside LED sponsors every 9 seconds
+    const cycleSlots = this.sponsors.length + 1;
+    const slot = Math.floor(elapsedSec / 9) % cycleSlots;
+    this.activeSponsorIdx = slot === 0 ? -1 : slot - 1;
+    return this.activeSponsorIdx >= 0 ? this.sponsors[this.activeSponsorIdx] : null;
+  }
+
   public update(
     season: number,
     week: number,
@@ -568,7 +597,11 @@ export class DynamicRibbonBoard {
     winner: FactionId | null,
     isDraw = false,
   ): void {
-    const sig = `${season}_${week}_${phase}_${counts.rock}_${counts.paper}_${counts.scissors}_${winner}_${isDraw}`;
+    const sponsor =
+      this.activeSponsorIdx >= 0 && this.activeSponsorIdx < this.sponsors.length
+        ? this.sponsors[this.activeSponsorIdx]
+        : null;
+    const sig = `${season}_${week}_${phase}_${counts.rock}_${counts.paper}_${counts.scissors}_${winner}_${isDraw}_${sponsor?.campaignId ?? 'none'}`;
     if (sig === this.lastSignature) return;
     this.lastSignature = sig;
 
@@ -577,11 +610,13 @@ export class DynamicRibbonBoard {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     // Top & bottom glowing trim
-    const accent = isDraw
-      ? '#94A3B8'
-      : winner
-        ? FACTIONS[winner].primaryHex
-        : '#38BDF8';
+    const accent = sponsor
+      ? sponsor.accentHex
+      : isDraw
+        ? '#94A3B8'
+        : winner
+          ? FACTIONS[winner].primaryHex
+          : '#38BDF8';
     ctx.fillStyle = accent;
     ctx.fillRect(0, 0, canvas.width, 8);
     ctx.fillRect(0, canvas.height - 8, canvas.width, 8);
@@ -589,7 +624,13 @@ export class DynamicRibbonBoard {
     ctx.font = '700 44px "Barlow Condensed", sans-serif';
     ctx.textBaseline = 'middle';
 
-    if (phase === 'post_match' && (isDraw || winner === null)) {
+    if (sponsor) {
+      ctx.fillStyle = sponsor.accentHex;
+      ctx.fillText(sponsor.brandName.toUpperCase().slice(0, 24), 28, 66);
+      ctx.fillStyle = '#F8FAFC';
+      ctx.font = '600 32px "Barlow Condensed", sans-serif';
+      ctx.fillText(sponsor.headlineText.toUpperCase().slice(0, 38), 420, 66);
+    } else if (phase === 'post_match' && (isDraw || winner === null)) {
       ctx.fillStyle = '#E2E8F0';
       ctx.fillText('THE TESSERACT · OFFICIAL DRAW', 28, 66);
       ctx.fillStyle = '#94A3B8';

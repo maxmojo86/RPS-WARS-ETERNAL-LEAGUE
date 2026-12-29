@@ -176,6 +176,15 @@ export class HypercubeJumbotron {
   private lastSnapshot: LiveMatchSnapshot | null = null;
   private emblemImage: HTMLImageElement | null = null;
   private logoImage: HTMLImageElement | null = null;
+  private commercialSlide: {
+    campaignId: string;
+    kind: 'jumbotron_shoutout' | 'jumbotron_intermission';
+    brandName: string;
+    headlineText: string;
+    tagline: string;
+    accentHex: string;
+    image: HTMLImageElement | null;
+  } | null = null;
   private drawCooldown = 0;
   private quality: BroadcastQualityId = 'high';
   private reducedMotion = false;
@@ -496,9 +505,118 @@ export class HypercubeJumbotron {
     this.screenTexture.needsUpdate = true;
   }
 
+  public setCommercialSlide(
+    slide: {
+      campaignId: string;
+      kind: 'jumbotron_shoutout' | 'jumbotron_intermission';
+      brandName: string;
+      headlineText: string;
+      tagline: string;
+      accentHex: string;
+      image: HTMLImageElement | null;
+    } | null,
+  ): void {
+    const prevId = this.commercialSlide?.campaignId ?? null;
+    const nextId = slide?.campaignId ?? null;
+    const prevImg = this.commercialSlide?.image ?? null;
+    const nextImg = slide?.image ?? null;
+    if (prevId === nextId && prevImg === nextImg) return;
+    this.commercialSlide = slide;
+    this.lastDrawKey = '';
+    if (this.lastSnapshot) {
+      this.drawScoreboard(this.lastSnapshot);
+    }
+  }
+
+  private drawCommercialInterstitial(
+    slide: NonNullable<HypercubeJumbotron['commercialSlide']>,
+    snap: LiveMatchSnapshot,
+  ): void {
+    const ctx = this.screenCtx;
+    if (!ctx) return;
+    const W = this.screenCanvas.width;
+    const H = this.screenCanvas.height;
+
+    ctx.fillStyle = '#060c18';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.strokeStyle = slide.accentHex || '#38bdf8';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(10, 10, W - 20, H - 20);
+
+    // Header bar
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(16, 16, W - 32, 68);
+    if (this.emblemImage) {
+      drawImagePreserveAspect(ctx, this.emblemImage, 58, 50, 46, 46);
+    }
+    ctx.fillStyle = slide.accentHex || '#38bdf8';
+    ctx.font = '900 24px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(
+      slide.kind === 'jumbotron_shoutout'
+        ? 'RPSN FAN WALL · JUMBOTRON SHOUTOUT'
+        : 'RPSN OFFICIAL COMMERCIAL PARTNER',
+      this.emblemImage ? 94 : 36,
+      58,
+    );
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '700 22px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(`THE TESSERACT · S${snap.season} W${snap.week}`, W - 36, 58);
+
+    // Artwork panel on left / center
+    if (slide.image) {
+      drawImagePreserveAspect(ctx, slide.image, 260, 290, 420, 320);
+    }
+
+    // Headline + brand typography on right
+    const textX = slide.image ? 510 : W / 2;
+    ctx.textAlign = slide.image ? 'left' : 'center';
+    ctx.fillStyle = slide.accentHex || '#38bdf8';
+    ctx.font = '800 28px Inter, system-ui, sans-serif';
+    ctx.fillText(slide.brandName.toUpperCase().slice(0, 26), textX, 200);
+
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '900 44px Inter, system-ui, sans-serif';
+    const headline = slide.headlineText.slice(0, 34);
+    ctx.fillText(headline, textX, 275);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '600 26px Inter, system-ui, sans-serif';
+    ctx.fillText(
+      (slide.tagline || 'LIVE AT THE TESSERACT · RPSN FANZONE').slice(0, 42),
+      textX,
+      340,
+    );
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = '700 18px Inter, system-ui, sans-serif';
+    ctx.fillText(
+      `SCOREBOARD: RCK ${snap.counts.rock} · PAP ${snap.counts.paper} · SCI ${snap.counts.scissors}`,
+      textX,
+      430,
+    );
+
+    this.screenTexture.needsUpdate = true;
+  }
+
   private drawScoreboard(snap: LiveMatchSnapshot): void {
     const ctx = this.screenCtx;
     if (!ctx) return;
+
+    // Between matches or during From The Stands, display approved Jumbotron shoutouts / sponsor cards
+    const allowCommercialSlide =
+      this.commercialSlide !== null &&
+      snap.phase !== 'live_match' &&
+      snap.activeFanEvent?.type !== 'kiss_cam' &&
+      !snap.mikeCheck.active &&
+      snap.broadcastSegment !== 'referee_review';
+    if (allowCommercialSlide && this.commercialSlide) {
+      this.drawCommercialInterstitial(this.commercialSlide, snap);
+      return;
+    }
+
     const W = this.screenCanvas.width;
     const H = this.screenCanvas.height;
 

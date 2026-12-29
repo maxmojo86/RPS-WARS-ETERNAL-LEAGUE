@@ -60,3 +60,13 @@ services:
       # Never enable local bootstrap in production
       - key: CHARACTER_LAB_ALLOW_LOCAL_BOOTSTRAP
         value: "false"
+      # RPSN Commercial Manager & FanZone (independent from Character Lab)
+      - key: COMMERCIAL_ADMIN_PASSCODE
+        sync: false
+      - key: COMMERCIAL_ADMIN_ALLOW_LOCAL_BOOTSTRAP
+        value: "false"
+      - key: FANZONE_DATA_DIR
+        value: /var/data/rpsn/fanzone-data
+      - key: FANZONE_PUBLIC_ASSETS_DIR
+        value: /var/data/rpsn/public-assets/fanzone
+

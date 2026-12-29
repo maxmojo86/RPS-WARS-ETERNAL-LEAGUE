@@ -10,14 +10,15 @@ import { FactionId } from '../../types/league';
  * - Elimination:      +6 pts per elimination
  * - Clutch bonus:     +4 pts per clutch elimination (outnumbered <= 3 or overtime)
  * - Match Win bonus:  +8 pts if athlete's faction wins outright
- * - Survival bonus:   +10 pts if alive at match end, otherwise floor(eliminatedAt / 8)
+ * - Survival bonus:   +10 pts if alive at match end, otherwise min(9, floor(eliminatedAt / 8))
+ *                     (eliminated athletes can never equal or exceed full-match survivors)
  * - Captain bonus:    2x total match points for the drafted Fantasy Captain
  *
  * Draw Scoring Rules:
  * - In an explicit draw (complete arena wipeout or overtime stalemate cap),
  *   NO faction wins outright, so the Match Win bonus (+8) is 0 for all athletes.
  * - Eliminations (+6), clutch bonuses (+4), and survival points (+10 if alive,
- *   or floor(eliminatedAt / 8) if eliminated) are still awarded normally.
+ *   or min(9, floor(eliminatedAt / 8)) if eliminated) are still awarded normally.
  */
 export const FANTASY_SCORING_RULES = {
   ELIMINATION_POINTS: 6,
@@ -25,6 +26,7 @@ export const FANTASY_SCORING_RULES = {
   WIN_BONUS: 8,
   DRAW_WIN_BONUS: 0,
   SURVIVAL_FULL_BONUS: 10,
+  SURVIVAL_ELIMINATED_MAX: 9,
   SURVIVAL_SECONDS_PER_POINT: 8,
   CAPTAIN_MULTIPLIER: 2,
 } as const;
@@ -61,9 +63,12 @@ export function calculateAthleteMatchFantasyPoints(
       : FANTASY_SCORING_RULES.DRAW_WIN_BONUS;
   const survivalBonus = input.alive
     ? FANTASY_SCORING_RULES.SURVIVAL_FULL_BONUS
-    : Math.floor(
-        Math.max(0, input.eliminatedAt ?? 0) /
-          FANTASY_SCORING_RULES.SURVIVAL_SECONDS_PER_POINT,
+    : Math.min(
+        FANTASY_SCORING_RULES.SURVIVAL_ELIMINATED_MAX,
+        Math.floor(
+          Math.max(0, input.eliminatedAt ?? 0) /
+            FANTASY_SCORING_RULES.SURVIVAL_SECONDS_PER_POINT,
+        ),
       );
 
   const totalPoints = elimPoints + clutchPoints + winBonus + survivalBonus;
